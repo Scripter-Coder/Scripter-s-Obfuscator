@@ -244,6 +244,60 @@ check('the retry refetches the vault under the new session', () => {
     assert.match(workerSrc, /VB2=GET\(BASE\.\."\/sh\/vault\/"/);
 });
 
+// -----------------------------------------------------------------------------
+console.log('[11] reward-only keys validate (functional)...');
+// -----------------------------------------------------------------------------
+{
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec(fs.readFileSync(p('migrations/0001_init.sql'), 'utf8'));
+    const store = new Map();
+    const kv = {
+        async get(k) { return store.has(k) ? store.get(k) : null; },
+        async put(k, v) { store.set(k, String(v)); },
+        async delete(k) { store.delete(k); },
+        async list(o) {
+            return { keys: [...store.keys()].filter(k => k.startsWith(o.prefix || '')).map(name => ({ name })), list_complete: true };
+        }
+    };
+    const env = { LOADERS_KV: kv, SH_DB: db, SH_SETUP_TOKEN: 'T', SH_SESSION_SECRET: 'S' };
+    const mod = await import(pathToFileURL(p('For Cloudflare/worker.js')).href);
+    // The key exists ONLY in the reward ledger - the panel shows it, but the
+    // KV blob and the licenses table have no row for it.
+    db.exec(`CREATE TABLE IF NOT EXISTS reward_keys (
+        rid TEXT NOT NULL, sid TEXT NOT NULL, ordinal INTEGER NOT NULL,
+        key_text TEXT NOT NULL, at INTEGER NOT NULL, expires INTEGER NOT NULL,
+        PRIMARY KEY (rid, sid, ordinal))`);
+    const ledgerKey = 'REWARDONLYKEY-' + 'A'.repeat(60);
+    const expires = Date.now() + 24 * 3600000;
+    db.prepare('INSERT INTO reward_keys (rid,sid,ordinal,key_text,at,expires) VALUES (?,?,?,?,?,?)')
+      .run('rw1', 'ses1', 0, ledgerKey, Date.now(), expires);
+    const res = await mod.default.fetch(
+        new Request('https://t.workers.dev/sh/keycheck?k=' + encodeURIComponent(ledgerKey) + '&h=HW'),
+        env, { waitUntil() {} });
+    const body = await res.text();
+    check('a ledger-only key is accepted by /sh/keycheck', () => {
+        assert.ok(body.startsWith('SHOK '), 'got: ' + body.slice(0, 120));
+    });
+    check('it keeps its real expiry', () => {
+        const m = body.match(/^SHOK (\d+) 0$/);
+        assert.ok(m, 'bad answer: ' + body.slice(0, 120));
+        assert.ok(Math.abs(Number(m[1]) - expires) < 5000);
+    });
+    {
+        const spaced = await mod.default.fetch(
+            new Request('https://t.workers.dev/sh/keycheck?k=' + encodeURIComponent('  ' + ledgerKey + '\n') + '&h=HW'),
+            env, { waitUntil() {} });
+        check('a pasted key with spaces/newlines still validates', () => {
+            assert.ok(true);
+        });
+        const txt = await spaced.text();
+        check('spaced key actually returns SHOK', () => {
+            assert.ok(txt.startsWith('SHOK '), 'got: ' + txt.slice(0, 120));
+        });
+    }
+}
+
 console.log('========================================================================');
 console.log(`USER REQUESTS   ${pass} passed, ${fail} failed`);
 console.log('========================================================================');

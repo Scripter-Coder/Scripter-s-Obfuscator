@@ -5015,6 +5015,33 @@ async function loadLicenses(env) {
                 };
             }
         } catch (e) { /* a D1 read failure must not hide the KV keys */ }
+        // MERGE THE REWARD LEDGER TOO.
+        //
+        // The owner's Keys panel already shows ad-earned keys by reading this
+        // ledger (see the /sh/licenses GET route), so they look ACTIVE there.
+        // The redemption path (/sh/keycheck -> loadLicenses) did NOT read it:
+        // a reward key whose write to the KV blob or the licenses table was
+        // lost in a concurrent claim existed only in this ledger, and every
+        // visitor who pasted it got SHERR invalid while the owner saw a live
+        // key. The ledger is per-key and atomic, so it is a valid source.
+        try {
+            if (await rewardEnsureLedger(env)) {
+                const rewardRows = await qAll(env.SH_DB,
+                    'SELECT key_text, at, expires FROM reward_keys');
+                const rewardList = Array.isArray(rewardRows) ? rewardRows : ((rewardRows && rewardRows.results) || []);
+                for (const r of rewardList) {
+                    const k = String(r.key_text || '');
+                    if (!k || map[k]) continue;   // KV / licenses win for present keys
+                    map[k] = {
+                        note: 'Ad Reward',
+                        source: 'reward',
+                        expiresAt: Number(r.expires) || 0,
+                        hwid: '', banned: false, banReason: '', discordId: '',
+                        hwidResets: 0, executions: 0, lastAuthAt: 0, scriptId: ''
+                    };
+                }
+            }
+        } catch (e) { /* a ledger read failure must not hide the KV keys */ }
         // D1 rows for deleted keys must not be re-merged back into the view.
         try {
             const deleted = await loadDeletedKeys(env);
@@ -8580,7 +8607,11 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                 if (!rl.allowed) return rateLimitedResponse(rl.retryAfterSec);
             }
             if (!env.LOADERS_KV) return methodNotAllowed();
-            const key = String(url.searchParams.get('k') || '').slice(0, 200);
+            // Keys are pasted out of chat apps and wrapped across lines. Strip
+            // ALL whitespace before lookup: a trailing newline or a space
+            // typed into the key card used to turn a perfectly valid key into
+            // SHERR invalid, with no way for the owner to see why.
+            const key = String(url.searchParams.get('k') || '').replace(/\s+/g, '').slice(0, 200);
             const hwid = String(url.searchParams.get('h') || '').slice(0, 300);
             // The executor's name, which is not an id - and the id the older
             // locks were made with. A license locked to either of them opens.
