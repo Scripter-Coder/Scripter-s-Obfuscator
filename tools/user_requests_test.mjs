@@ -231,8 +231,21 @@ check('the publisher keeps an honest size-based estimate', () => {
     assert.match(mainSrc, /const etaSeconds = Math\.max\(6,/);
     assert.match(workerSrc, /etaSeconds: Math\.max\(6,/);
 });
-check('the in-game ETA is computed from the bytes actually delivered', () => {
-    assert.match(workerSrc, /SHFMT\(3\.5\+\(#body\/1024\)\*0\.016\)/);
+check('the in-game ETA is computed from the assembled artifact size', () => {
+    // After assembly #B is the real size (chained parts included); #body at
+    // the old print site was only the SHG header for large scripts.
+    assert.match(workerSrc, /SHFMT\(2\+\(#B\/1024\)\*0\.006\)/);
+    assert.match(workerSrc, /SHFMT\(1\.5\+\(#B\/1024\)\*0\.004\)/);
+});
+check('DEC uses native bit32.bxor when available (loop kept as fallback)', () => {
+    assert.match(workerSrc, /local BX=\(bit32 and bit32\.bxor\) or function\(a,b\)/);
+});
+check('DEC prints measured progress on slow executors', () => {
+    assert.match(workerSrc, /% decrypted \(approximately /);
+    assert.match(workerSrc, /SHNOW and SHNOW\(\) or 0/);
+});
+check('elapsed time prefers os.clock over tick/os.time', () => {
+    assert.match(workerSrc, /pcall\(os\.clock\)/);
 });
 check('the loader reports the measured elapsed time too', () => {
     assert.match(workerSrc, /SHSTATUS\("Finished in "..SHFMT\(SHNOW\(\)-SH_T0\)/);

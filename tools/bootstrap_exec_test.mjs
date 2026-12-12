@@ -249,11 +249,11 @@ const PAYLOAD = 'local G=(getgenv and getgenv()) or _G\n' +
 // COMPILED, so a `local B` declared AFTER `function DEC(...)` leaves the B inside
 // DEC bound to the GLOBAL B, which is nil. The real bootstrap declares
 // `local SK, B` before the cipher block, and the extracted block starts at
-// `local function BX`, so that declaration has to be recreated in the same order.
+// `local BX`, so that declaration has to be recreated in the same order.
 console.log('[cipher] the JS mirror is checked against the real Lua DEC...');
 {
   const generated = factory(ID, BASE, true);
-  const cs = generated.indexOf('local function BX(a,b)');
+  const cs = generated.indexOf('local BX=');
   const ce = generated.indexOf('local src=B', cs);
   if (cs < 0 || ce < 0) { console.error('FATAL: cipher block not found in the generated bootstrap'); process.exit(2); }
   const cipherSrc = generated.slice(cs, ce);

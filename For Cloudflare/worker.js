@@ -11673,7 +11673,9 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
                 + 'if m>0 then o[#o+1]=m..(m==1 and " minute" or " minutes") end '
                 + 'if s>0 or #o==0 then o[#o+1]=s..(s==1 and " second" or " seconds") end '
                 + 'return table.concat(o," ") end\n'
-                + 'local function SHNOW() local ok,v=pcall(tick) if ok and type(v)=="number" then return v end return os.time() end\n'
+                // os.clock first: tick() is deprecated and os.time() has 1s
+                // granularity, which made short loads report 0-1s elapsed.
+                + 'local function SHNOW() local ok,v=pcall(os.clock) if ok and type(v)=="number" then return v end local ok2,v2=pcall(tick) if ok2 and type(v2)=="number" then return v2 end return os.time() end\n'
                 + 'local SH_T0=SHNOW()\n'
                 + 'SHSTATUS("Script Sucessfully Executed ✅")\n'
                 + 'SHSTATUS("Checking Security Checks 🔄️")\n'
@@ -11935,11 +11937,11 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + 'end\n'
         + 'if type(body)~="string" then DIE("Delivery failed.") return end\n'
         + 'if body:sub(1,6)=="SHERR " then DIE(DENYMSG(body:sub(7):gsub("%s+$",""))) return end\n'
-        // The estimate is computed HERE, from the bytes actually delivered -
-        // not from a publisher-side guess. ~3.5 s of fixed round trips plus
-        // ~16 s per MB of Roblox compile/VM work (measured on this platform).
-        // A one-line script and a 3 MB hub now report very different waits.
-        + (statusOn ? 'SHSTATUS("Loading Script... (Will take approximately "..SHFMT(3.5+(#body/1024)*0.016)..") ✅⌛")\n' : '')
+        // NOTE: the "approximately X" estimate is printed AFTER assembly
+        // (below), not here. At this point #body is only the delivery header
+        // for a chained (SHG) script - the parts it is made of have not been
+        // fetched yet - so an estimate from #body badly understated large
+        // scripts. After assembly #B is the real artifact size.
         // ---- 4. assemble the payload
         + 'local SK, B\n'
         // CH marks a chained delivery. Its parts are stored as plain obfuscated
@@ -11993,6 +11995,13 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + 'else\n'
         + '  DIE("Unrecognised delivery format.") return\n'
         + 'end\n'
+        // The estimate, from the REAL assembled size #B. Keyed deliveries pay
+        // the DEC loop (native bit32.bxor where available, else the 32-step
+        // fallback measured at ~47 s/MB in fengari, ~10x faster in Luau):
+        // ~6 s/MB of ciphertext. Keyless/chained skip DEC and pay compile +
+        // VM startup: ~4 s/MB. The decrypt progress below then corrects this
+        // number live on slow executors, and "Finished in" closes the loop.
+        + (statusOn ? 'if KEYED and not CH then SHSTATUS("Loading Script... (Will take approximately "..SHFMT(2+(#B/1024)*0.006)..") ✅⌛") else SHSTATUS("Loading Script... (Will take approximately "..SHFMT(1.5+(#B/1024)*0.004)..") ✅⌛") end\n' : '')
                 // ===========================================================================
         // 5. DECRYPT LOCALLY WITH THE LICENCE KEY
         //
@@ -12026,7 +12035,11 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         // ===========================================================================
 
 
-        + 'local function BX(a,b) a=a%4294967296 b=b%4294967296 local r,p=0.0,1.0 for _=1,32 do '
+        // bit32.bxor when the executor has it (Roblox Luau always does): the
+        // 32-iteration bit loop costs ~47 s/MB in a JS Lua VM and dominated
+        // every keyed load. Identical results - bxor of two 32-bit values -
+        // with the loop kept as the fallback for environments without bit32.
+        + 'local BX=(bit32 and bit32.bxor) or function(a,b) a=a%4294967296 b=b%4294967296 local r,p=0.0,1.0 for _=1,32 do '
         + 'local x=a%2 local y=b%2 if x~=y then r=r+p end a=(a-x)/2 b=(b-y)/2 p=p*2 end return r end\n'
         + 'local function SD(k,i) local h=5381.0+i*7 for j=1,#k do local c=string.byte(k,j) '
         + 'h=(h*33+c)%4294967296 end return h end\n'
@@ -12061,7 +12074,7 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
 + ' if type(B)~="string" then return nil end\n'
 + ' local BD=(B:match("^[A-Za-z0-9+/=]+$")) and _b64dec(B) or B\n'
 + ' if #BD==0 then return nil end\n'
-+ ' local s={a,b,c,d} local o={} for i=1,#BD do local x=NX(s) o[i]=string.char(BX(string.byte(BD,i),x%256)) end\n'
++ ' local s={a,b,c,d} local o={} local _t0=SHNOW and SHNOW() or 0 local _step=math.max(65536,math.floor(#BD/8)) local _next=_step for i=1,#BD do local x=NX(s) o[i]=string.char(BX(string.byte(BD,i),x%256)) if i>=_next then local _el=(SHNOW and SHNOW() or 0)-_t0 if _el>1 and SHSTATUS then SHSTATUS("Loading Script... "..math.floor(i/#BD*100).."% decrypted (approximately "..SHFMT(_el*(#BD-i)/i*1.6+2).." left) ✅⌛") end _next=_next+_step end end\n'
 + ' local t=table.concat(o) if t:sub(1,4)~="SHOK" then return nil end return t:sub(5) end\n'
         + 'local src=B\n'
         + 'if KEYED and not CH then\n'

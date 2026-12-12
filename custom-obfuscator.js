@@ -1621,31 +1621,153 @@ export function applyCustomObfuscator(code, options, debugInfo) {
     code = String(code == null ? '' : code).replace(/\bcontinue\b/g, '__sh_continue()');
     // Luau compound assignment (a += 1, a -= 1, ...) is not Lua 5.1 syntax.
     // Rewrite to plain assignment so the VM parser accepts it.
+    //
+    // This used to be a regex whose RHS capture ran to end-of-line and peeled
+    // only ONE trailing block terminator. Single-line nested blocks broke:
+    //   if c then if d then used += 1 end end  ->  used = used + (1 end) end
+    // and a same-line else branch was swallowed whole:
+    //   if c then y += 1 else y += 7 end       ->  y = y + (1 else y += 7) end
+    // Both are valid Luau that runs fine unobfuscated. So this is now a small
+    // scanner: it skips strings/comments, parses a real LHS (dotted/indexed),
+    // and ends the RHS at the first top-level terminator (end/else/elseif/
+    // until/local/return/break, ';', newline, or an unbalanced closer),
+    // tracking paren/bracket/brace depth and block depth (function/if/do/
+    // repeat) inside the RHS so terminators inside it are not mistaken for
+    // the end of the assignment. The suffix after the RHS is left in place
+    // and scanned normally, so a following `else y += 7` rewrites itself.
+    function _isIdStartCh(c) { return !!c && /[A-Za-z_]/.test(c); }
+    function _isIdCh(c) { return !!c && /[A-Za-z0-9_]/.test(c); }
+    function _longLvl(s, i) {
+        var j = i + 1, lvl = 0;
+        while (s[j] === '=') { lvl++; j++; }
+        return s[j] === '[' ? lvl : -1;
+    }
+    function _isStrStart(s, i) {
+        var c = s[i];
+        return c === '"' || c === "'" || (c === '[' && _longLvl(s, i) >= 0);
+    }
+    function _skipStr(s, i) {
+        var q = s[i];
+        if (q === '"' || q === "'") {
+            var j = i + 1;
+            while (j < s.length) {
+                if (s[j] === '\\') { j += 2; continue; }
+                if (s[j] === q) return j + 1;
+                if (s[j] === '\n') return j;
+                j++;
+            }
+            return j;
+        }
+        var lvl = _longLvl(s, i);
+        if (lvl < 0) return i + 1;
+        var close = ']' + new Array(lvl + 1).join('=') + ']';
+        var e = s.indexOf(close, i + lvl + 2);
+        return e === -1 ? s.length : e + close.length;
+    }
+    function _skipComment(s, i) {
+        var j = i + 2;
+        if (s[j] === '[' && _longLvl(s, j) >= 0) {
+            var lvl = _longLvl(s, j);
+            var close = ']' + new Array(lvl + 1).join('=') + ']';
+            var e = s.indexOf(close, j + lvl + 2);
+            return e === -1 ? s.length : e + close.length;
+        }
+        var nl = s.indexOf('\n', i);
+        return nl === -1 ? s.length : nl;
+    }
+    var _KW = { and: 1, break: 1, do: 1, else: 1, elseif: 1, end: 1, false: 1, for: 1, function: 1, goto: 1, if: 1, in: 1, local: 1, nil: 1, not: 1, or: 1, repeat: 1, return: 1, then: 1, true: 1, until: 1, while: 1 };
+    function _parseLHS(s, i) {
+        if (!_isIdStartCh(s[i])) return null;
+        var j = i;
+        while (j < s.length && _isIdCh(s[j])) j++;
+        if (_KW[s.slice(i, j)]) return null;
+        while (true) {
+            if (s[j] === '.' && _isIdStartCh(s[j + 1])) {
+                j++;
+                while (j < s.length && _isIdCh(s[j])) j++;
+                continue;
+            }
+            if (s[j] === '[') {
+                var depth = 0, k = j, ok = false;
+                while (k < s.length) {
+                    if (_isStrStart(s, k)) { k = _skipStr(s, k); continue; }
+                    if (s[k] === '-' && s[k + 1] === '-') { k = _skipComment(s, k); continue; }
+                    if (s[k] === '[') depth++;
+                    else if (s[k] === ']') { depth--; if (depth === 0) { k++; ok = true; break; } }
+                    k++;
+                }
+                if (!ok) return null;
+                j = k;
+                continue;
+            }
+            break;
+        }
+        return { text: s.slice(i, j), end: j };
+    }
+    function _rhsEnd(s, start) {
+        var par = 0, brk = 0, brc = 0, blk = 0, i = start;
+        function _top() { return par === 0 && brk === 0 && brc === 0 && blk === 0; }
+        function _trimPos(p) { while (p > start && (s[p - 1] === ' ' || s[p - 1] === '\t' || s[p - 1] === '\r')) p--; return p; }
+        while (i < s.length) {
+            var c = s[i];
+            if (_isStrStart(s, i)) { i = _skipStr(s, i); continue; }
+            if (c === '-' && s[i + 1] === '-') {
+                if (_top()) return _trimPos(i);
+                i = _skipComment(s, i); continue;
+            }
+            if (c === '(') { par++; i++; continue; }
+            if (c === ')') { if (par === 0 && _top()) return _trimPos(i); if (par > 0) par--; i++; continue; }
+            if (c === '[') { brk++; i++; continue; }
+            if (c === ']') { if (brk === 0 && _top()) return _trimPos(i); if (brk > 0) brk--; i++; continue; }
+            if (c === '{') { brc++; i++; continue; }
+            if (c === '}') { if (brc === 0 && _top()) return _trimPos(i); if (brc > 0) brc--; i++; continue; }
+            if (_top() && (c === ';' || c === '\n')) return _trimPos(i);
+            if (_isIdStartCh(c)) {
+                var j = i;
+                while (j < s.length && _isIdCh(s[j])) j++;
+                var w = s.slice(i, j);
+                if (!(i > 0 && s[i - 1] === '.')) {
+                    if (_top() && (w === 'end' || w === 'else' || w === 'elseif' || w === 'until' || w === 'local' || w === 'return' || w === 'break')) return _trimPos(i);
+                    if (w === 'function' || w === 'if' || w === 'do' || w === 'repeat') blk++;
+                    else if ((w === 'end' || w === 'until') && blk > 0) blk--;
+                }
+                i = j; continue;
+            }
+            i++;
+        }
+        return _trimPos(s.length);
+    }
+    function _rewriteCompound(s, op, sym) {
+        var out = '', i = 0;
+        while (i < s.length) {
+            var c = s[i];
+            if (_isStrStart(s, i)) { var je = _skipStr(s, i); out += s.slice(i, je); i = je; continue; }
+            if (c === '-' && s[i + 1] === '-') { var jc = _skipComment(s, i); out += s.slice(i, jc); i = jc; continue; }
+            if (_isIdStartCh(c) && !(i > 0 && (_isIdCh(s[i - 1]) || s[i - 1] === '.'))) {
+                var lhs = _parseLHS(s, i);
+                if (lhs) {
+                    var k = lhs.end;
+                    while (k < s.length && (s[k] === ' ' || s[k] === '\t' || s[k] === '\r' || s[k] === '\n')) k++;
+                    if (s.substr(k, op.length) === op && s[k + op.length] !== '=' && !(op === '/=' && s[k + 1] === '/')) {
+                        var r = k + op.length;
+                        while (r < s.length && (s[r] === ' ' || s[r] === '\t' || s[r] === '\r' || s[r] === '\n')) r++;
+                        var re = _rhsEnd(s, r);
+                        var rhs = s.slice(r, re).trim();
+                        if (rhs) {
+                            out += lhs.text + ' = ' + lhs.text + ' ' + sym + ' (' + rhs + ')';
+                            i = re; continue;
+                        }
+                    }
+                    out += lhs.text; i = lhs.end; continue;
+                }
+            }
+            out += c; i++;
+        }
+        return out;
+    }
     var _cas = [['//=', '//'], ['-=','-'], ['+=','+'], ['*=','*'], ['/=', '/'], ['^=', '^'], ['%=', '%'], ['..=', '..']];
     for (var _ci = 0; _ci < _cas.length; _ci++) {
-        var _op = _cas[_ci][0];
-        var _sym = _cas[_ci][1];
-        var _escOp = _op.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        var _re = new RegExp('([A-Za-z_][A-Za-z0-9_.\\[\\]\\"\\x27]*)\\s*' + _escOp + '\\s*([^\\n;]+)', 'g');
-        code = code.replace(_re, function (_m, _left, _right) {
-            _left = String(_left).trim();
-            _right = String(_right);
-            if (!/^[A-Za-z_]/.test(_left)) return _m;
-            if (_left.indexOf('=') !== -1) return _m;
-            var _cmtIdx = _right.indexOf('--');
-            var _rhs = _right, _cmt = '';
-            if (_cmtIdx !== -1) { _rhs = _right.slice(0, _cmtIdx); _cmt = _right.slice(_cmtIdx); }
-            // Split any trailing block terminator (e.g. the `end` of an inline
-            // `if cond then x += 1 end`) OFF the expression and keep it OUTSIDE
-            // the parentheses. Luau allows `if cond then x += expr end` on one
-            // line; swallowing `end` into the RHS produced `x = x + (expr end)`
-            // (syntax error), and dropping it entirely broke the `if`.
-            var _expr = _rhs.trim(), _trail = '';
-            var _tm = _expr.match(/^([\s\S]*?)\s+(end|else|elseif|then|until|do)\s*$/);
-            if (_tm) { _expr = _tm[1].trim(); _trail = _tm[2]; }
-            return _left + ' = ' + _left + ' ' + _sym + ' (' + _expr + ')'
-                + (_trail ? ' ' + _trail : '') + (_cmt ? ' ' + _cmt.trim() : '');
-        });
+        code = _rewriteCompound(code, _cas[_ci][0], _cas[_ci][1]);
     }
     // Validate the REWRITTEN source before encrypting. This is the safety net:
     // if a Luau construct is unsupported or a rewrite produced invalid Lua,
