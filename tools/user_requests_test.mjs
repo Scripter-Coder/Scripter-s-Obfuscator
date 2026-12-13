@@ -253,8 +253,15 @@ check('the loader reports the measured elapsed time too', () => {
 check('a fresh session is minted for nosession / stale too', () => {
     assert.match(workerSrc, /rsn=="nonce" or rsn=="nosession" or rsn=="no-session" or rsn=="stale"/);
 });
-check('the retry refetches the vault under the new session', () => {
-    assert.match(workerSrc, /VB2=GET\(BASE\.\."\/sh\/vault\/"/);
+check('the artifact is fetched before the vault (spend first, vault after)', () => {
+    const bodyAt = workerSrc.indexOf('local body=GET(CDN');
+    const vaultAt = workerSrc.indexOf('local VB=GET(BASE.."/sh/vault/"');
+    assert.ok(bodyAt > 0 && vaultAt > bodyAt,
+        'vault fetch must come after the artifact fetch in the bootstrap');
+    assert.ok(!workerSrc.includes('VB2'), 'stale vault-first retry block remains');
+});
+check('the vault route accepts a just-spent session within its grace window', () => {
+    assert.match(workerSrc, /consumedAt > 0 && now - consumedAt < 300000/);
 });
 
 // -----------------------------------------------------------------------------
@@ -307,6 +314,60 @@ console.log('[11] reward-only keys validate (functional)...');
         const txt = await spaced.text();
         check('spaced key actually returns SHOK', () => {
             assert.ok(txt.startsWith('SHOK '), 'got: ' + txt.slice(0, 120));
+        });
+    }
+}
+
+// -----------------------------------------------------------------------------
+console.log('[12] vault after spend (functional)...');
+// -----------------------------------------------------------------------------
+{
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec(fs.readFileSync(p('migrations/0001_init.sql'), 'utf8'));
+    const store = new Map();
+    const kv = {
+        async get(k) { return store.has(k) ? store.get(k) : null; },
+        async put(k, v) { store.set(k, String(v)); },
+        async delete(k) { store.delete(k); },
+        async list(o) {
+            return { keys: [...store.keys()].filter(k => k.startsWith(o.prefix || '')).map(name => ({ name })), list_complete: true };
+        }
+    };
+    const ID12 = 'ScripterHub1234567';
+    store.set('sh_meta_' + ID12, JSON.stringify({
+        name: 'T', user: 'u', keyless: true, authRequired: false,
+        hasVault: true, visibility: 'anyone'
+    }));
+    store.set('sh_loader_' + ID12, 'print("hi")');
+    store.set('sh_vault_' + ID12, 'VAULTDATA');
+    const env = { LOADERS_KV: kv, SH_DB: db, SH_SETUP_TOKEN: 'T', SH_SESSION_SECRET: 'S' };
+    const mod = await import(pathToFileURL(p('For Cloudflare/worker.js')).href);
+    const call12 = async (method, path, body) => {
+        const req = new Request('https://t.workers.dev' + path, {
+            method,
+            headers: { 'User-Agent': 'Roblox/570 Delta Executor', 'CF-Connecting-IP': '203.0.113.9', 'Content-Type': 'application/json' },
+            body: body ? JSON.stringify(body) : undefined
+        });
+        const r = await mod.default.fetch(req, env, { waitUntil() {} });
+        return r.text();
+    };
+    const mint = await call12('POST', '/sh/session', { id: ID12, k: '', h: 'HW1' });
+    const m = mint.match(/^SHS (\S+) (\S+) /);
+    check('a keyless session mints', () => { assert.ok(m, 'mint failed: ' + mint.slice(0, 120)); });
+    if (m) {
+        const sid = m[1], nonce = m[2];
+        const spend = await call12('GET', '/sh/a/' + ID12 + '?s=' + sid + '&n=' + nonce);
+        check('the artifact spends the session', () => {
+            assert.ok(spend.startsWith('SHL\n'), 'spend failed: ' + spend.slice(0, 120));
+        });
+        const vaultAfter = await call12('GET', '/sh/vault/' + ID12 + '?s=' + sid + '&n=' + nonce);
+        check('the vault is still readable AFTER the spend (grace window)', () => {
+            assert.strictEqual(vaultAfter, 'VAULTDATA');
+        });
+        const vaultWrong = await call12('GET', '/sh/vault/' + ID12 + '?s=' + sid + '&n=WRONG');
+        check('a wrong nonce still gets no vault', () => {
+            assert.ok(vaultWrong.startsWith('SHERR no-session'), 'got: ' + vaultWrong.slice(0, 80));
         });
     }
 }

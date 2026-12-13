@@ -8977,9 +8977,10 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
         // session is minted by /sh/session, which is where the key is
         // checked, so the vault is behind the same door as the script.
         //
-        // It does NOT spend the session. The init layer fetches the vault
-        // FIRST and the artifact SECOND, and the artifact's fetch is the one
-        // that spends the nonce.
+        // It does NOT spend the session. The init layer spends the session on
+        // the artifact FIRST (below), then fetches the vault - see the grace
+        // window in the check under this comment for why the vault-first
+        // order caused SHERR nosession on slow transports.
         if (url.pathname.match(/^\/sh\/vault\/(ScripterHub[0-9]{6,16})$/) && (request.method === 'GET' || request.method === 'POST')) {
             const limited = await guardRate(env, 'deliver', rateIdentity(request, url));
             if (limited) return limited;
@@ -8990,8 +8991,19 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
             const vnonce = String(url.searchParams.get('n') || '').slice(0, 80);
             const now = Date.now();
             const row = await state.peekSession(vsid, now);
-            const alive = row && !row.consumed_at && !row.revoked
-                && Number(row.expires_at) > now && row.script_id === vid && row.nonce === vnonce;
+            const consumedAt = Number(row && row.consumed_at) || 0;
+            // VAULT AFTER SPEND, WITH A GRACE WINDOW. The init layer used to
+            // fetch the vault FIRST and the artifact second, putting a whole
+            // vault download inside the 60s mint-to-spend window: fast
+            // request() devices fit easily, slow game:HttpGet devices (Roblox
+            // proxies) did not, and the session expired before the artifact
+            // was requested -> SHERR nosession that repeated on the recovery
+            // retry, which fetched in the same order. The layer now spends
+            // first (window = one request), then reads the vault, so a
+            // consumed session may still fetch it for 5 minutes after the
+            // spend. Same sid+nonce pair, same script, still revoked-checked.
+            const alive = row && !row.revoked && row.script_id === vid && row.nonce === vnonce
+                && (Number(row.expires_at) > now || (consumedAt > 0 && now - consumedAt < 300000));
             if (!alive) {
                 return new Response('SHERR no-session\n', {
                     status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }
@@ -11759,6 +11771,9 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         // loader retries once on its own; if it still sees this, the honest
         // instruction is to wait and re-execute rather than to paste a new key.
         + ' if r=="busy" then return "Too many requests. Wait a moment then re-execute the script - your key is fine." end\n'
+        // Session-state refusals used to print the raw code ("Denied:
+        // nosession"). Say what happened and what to do instead.
+        + ' if r=="nosession" or r=="no-session" or r=="stale" then return "Session expired while loading. Re-execute the script." end\n'
         + ' return "Denied: "..r\n'
         + 'end\n'
         // ---- transport
@@ -11894,14 +11909,20 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         // is not in the file: the artifact asks for it here, at runtime, and
         // the worker hands it over to the session that was just proved.
         //
-        // It is fetched FIRST because the artifact's fetch is the one that
-        // spends the nonce. The vault route does not spend anything.
+        // The artifact is fetched FIRST because its fetch is the one that
+        // spends the nonce, and the mint-to-spend window is only 60s. The
+        // vault used to be fetched before it: a whole vault download inside
+        // that window. Fast request() devices fit; slow game:HttpGet devices
+        // expired first and got SHERR nosession, then hit it again on the
+        // recovery retry below, which fetched in the same order. Spending
+        // first shrinks the window to one request; the vault follows right
+        // after (the vault route accepts a just-spent session within a grace
+        // window), still before anything executes.
         //
-        // Without this, the file a visitor has contains the whole script in
-        // an encrypted form and the key that unpacks it, and copying the file
-        // and running one function is the entire deobfuscation.
-        + (hasVault ? ('local VB=GET(BASE.."/sh/vault/"..ID.."?s="..S.."&n="..N)\n'
-            + 'if type(VB)=="string" and VB~="" and VB:sub(1,4)~="SHERR" then G.__SH_VAULT_B64=VB; _G.__SH_VAULT_B64=VB end\n') : '')
+        // Without the vault fetch at all, the file a visitor has contains
+        // the whole script in an encrypted form and the key that unpacks it,
+        // and copying the file and running one function is the entire
+        // deobfuscation - so the vault still only ever comes from the worker.
         + 'local body=GET(CDN.."?s="..S.."&n="..N)\n'
         // Matched, not sliced. The first draft used body:sub(1,10)=="SHERR
         // nonce", and "SHERR nonce" is ELEVEN characters - so the recovery
@@ -11928,15 +11949,18 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + '  if type(r2)=="string" then S2,N2=r2:match("^SHS (%S+) (%S+) %S+") end\n'
         + '  if S2 and N2 then\n'
         + '   S,N=S2,N2\n'
-        // The vault is bound to the OLD session too, so it must be fetched
-        // again under the fresh pair or the artifact will run with no strings.
-        + (hasVault ? ('   local VB2=GET(BASE.."/sh/vault/"..ID.."?s="..S.."&n="..N)\n'
-            + '   if type(VB2)=="string" and VB2~="" and VB2:sub(1,4)~="SHERR" then G.__SH_VAULT_B64=VB2; _G.__SH_VAULT_B64=VB2 end\n') : '')
+        // No vault fetch here any more: it sits after the artifact spend on
+        // the common path below, under whichever pair is current by then.
         + '   body=GET(CDN.."?s="..S.."&n="..N)\n'
         + '  end\n'
         + 'end\n'
         + 'if type(body)~="string" then DIE("Delivery failed.") return end\n'
         + 'if body:sub(1,6)=="SHERR " then DIE(DENYMSG(body:sub(7):gsub("%s+$",""))) return end\n'
+        // The vault, fetched AFTER the spend (see the order note above) and
+        // still before assembly/decrypt/execute, under the current pair -
+        // the original one, or the recovery pair if the retry fired.
+        + (hasVault ? ('local VB=GET(BASE.."/sh/vault/"..ID.."?s="..S.."&n="..N)\n'
+            + 'if type(VB)=="string" and VB~="" and VB:sub(1,4)~="SHERR" then G.__SH_VAULT_B64=VB; _G.__SH_VAULT_B64=VB end\n') : '')
         // NOTE: the "approximately X" estimate is printed AFTER assembly
         // (below), not here. At this point #body is only the delivery header
         // for a chained (SHG) script - the parts it is made of have not been
