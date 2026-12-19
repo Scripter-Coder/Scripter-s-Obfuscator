@@ -103,6 +103,16 @@ check('the page is told no postback has arrived yet', before.postbackSeen === fa
 const badSecret = await call('GET', pbPath('llclick-bad', IP, 'WRONG'));
 check('a postback with the wrong secret is refused', badSecret.ok === false, badSecret.text.slice(0, 120));
 
+// The exact production call: click_id EMPTY, ip and unique_id real.
+{
+    const uPath = '/sh/reward/postback?rid=' + RID + '&step=0&key=' + encodeURIComponent(SECRET)
+        + '&click_id=&ip=' + IP + '&unique_id=ULEGIT-1';
+    const u = await call('GET', uPath);
+    check('an empty click_id falls back to unique_id', u.ok === true, u.text.slice(0, 120));
+    check('and the click is parked under that unique id',
+        env.LOADERS_KV._store.has('sh_rclk_ULEGIT-1'));
+}
+
 // The shape actually observed in production: the owner typed the macros into
 // the url AND selected the parameters, so LootLabs appended them again:
 //     click_id={CLICK_ID}&click_id=<real>&ip={IP}&ip=<real>

@@ -11287,7 +11287,17 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
             const r = await loadReward(env, rid);
             if (!r || !(r.checkpoints || [])[i]) return jsonResponse({ ok: false, error: 'unknown step' }, 400);
             const cp = r.checkpoints[i];
-            const clickId = String(body.click_id || '').slice(0, 120);
+            // UNIQUE_ID IS A VALID PROOF ID WHEN CLICK_ID IS EMPTY.
+            //
+            // Observed in production from LootLabs itself:
+            //   click_id=(empty)&ip=93.148.110.212&unique_id=249210329771768037
+            // It substituted ip and unique_id but left click_id blank, so the
+            // call was refused and the visitor watched an ad that never
+            // counted. unique_id is documented as a unique id per completed
+            // task - exactly what the replay guard needs - and the IP binding
+            // and the shared secret are unchanged, so using it as the fallback
+            // adds no way to forge a completion.
+            const clickId = String(body.click_id || body.unique_id || '').slice(0, 120);
             if (!clickId) return jsonResponse({ ok: false, error: 'No click_id - the provider did not report back.' }, 400);
 
             // THE SHARED SECRET. The owner pastes their provider key into the
