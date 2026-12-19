@@ -11244,17 +11244,41 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
             const limited = rewardRate(request, url, 'reward-cb');
             if (limited) return limited;
             let body = {};
+            const looksMacro = (v) => /^\{[A-Z0-9_]+\}$/i.test(String(v || '').trim());
             if (request.method === 'POST') {
                 try { body = await request.json(); } catch (e) { body = {}; }
+                // Same rule for a JSON body: an unsubstituted placeholder is
+                // not evidence of anything.
+                for (const f of ['click_id', 'clickId', 'ip', 'unique_id', 'uniqueId']) {
+                    if (body[f] !== undefined && looksMacro(body[f])) body[f] = '';
+                }
             } else {
                 // The documented shape: a GET with query parameters.
+                //
+                // A MACRO PLACEHOLDER IS NOT A VALUE. LootLabs appends the
+                // selected parameters to the configured url, so after the
+                // owner has already typed {CLICK_ID} into it the call arrives
+                // as `click_id={CLICK_ID}&click_id=<real>`. searchParams.get()
+                // returns the FIRST one - the literal placeholder - so the
+                // click was parked under the text "{CLICK_ID}" with the ip
+                // "{IP}" and no visitor could ever match it. That is exactly
+                // the observed row in KV. Pick the first REAL value instead,
+                // and treat a placeholder-only parameter as absent.
+                const pick = (names) => {
+                    for (const name of names) {
+                        for (const v of url.searchParams.getAll(name)) {
+                            if (v && !looksMacro(v)) return v;
+                        }
+                    }
+                    return '';
+                };
                 body = {
-                    rid: url.searchParams.get('rid') || '',
-                    step: url.searchParams.get('step') || url.searchParams.get('i'),
-                    click_id: url.searchParams.get('click_id') || url.searchParams.get('clickId') || '',
-                    ip: url.searchParams.get('ip') || '',
-                    unique_id: url.searchParams.get('unique_id') || url.searchParams.get('uniqueId') || '',
-                    key: url.searchParams.get('key') || ''
+                    rid: pick(['rid']),
+                    step: pick(['step', 'i']),
+                    click_id: pick(['click_id', 'clickId']),
+                    ip: pick(['ip']),
+                    unique_id: pick(['unique_id', 'uniqueId']),
+                    key: pick(['key'])
                 };
             }
             const rid = String(body.rid || '').slice(0, 40);

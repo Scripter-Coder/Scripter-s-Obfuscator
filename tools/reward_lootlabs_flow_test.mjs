@@ -103,8 +103,23 @@ check('the page is told no postback has arrived yet', before.postbackSeen === fa
 const badSecret = await call('GET', pbPath('llclick-bad', IP, 'WRONG'));
 check('a postback with the wrong secret is refused', badSecret.ok === false, badSecret.text.slice(0, 120));
 
-const pb = await call('GET', pbPath('llclick-1', IP));
-check('a postback signed with the checkpoint secret is accepted', pb.ok === true, pb.text.slice(0, 120));
+// The shape actually observed in production: the owner typed the macros into
+// the url AND selected the parameters, so LootLabs appended them again:
+//     click_id={CLICK_ID}&click_id=<real>&ip={IP}&ip=<real>
+// The literal placeholder comes FIRST, so a plain searchParams.get() reads it.
+const dupPath = '/sh/reward/postback?rid=' + RID + '&step=0&key=' + encodeURIComponent(SECRET)
+    + '&click_id=' + encodeURIComponent('{CLICK_ID}') + '&click_id=llclick-1'
+    + '&ip=' + encodeURIComponent('{IP}') + '&ip=' + IP
+    + '&unique_id=' + encodeURIComponent('{UNIQUE_ID}');
+const pb = await call('GET', dupPath);
+check('a postback carrying the literal macros too is accepted', pb.ok === true, pb.text.slice(0, 120));
+{
+    const parked = JSON.parse(env.LOADERS_KV._store.get('sh_rclk_llclick-1') || 'null');
+    check('the click is parked under the REAL click id', !!parked);
+    check('with the REAL ip, not the placeholder', parked && parked.ip === IP, parked && parked.ip);
+    check('nothing is parked under the placeholder text',
+        !env.LOADERS_KV._store.has('sh_rclk_{CLICK_ID}'));
+}
 
 // The provider may spell the address differently (IPv4-mapped IPv6 form).
 const mapped = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=' + FP + '&sid=' + (start.sid || ''), null, '::ffff:' + IP);
