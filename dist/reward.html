@@ -529,11 +529,25 @@
 
     function onClaim() {
         var b = document.getElementById('claimBtn');
-        if (b) b.disabled = true;
+        if (b) { b.disabled = true; b.textContent = '⏳ Creating your key...'; }
         api('/sh/reward/claim', { method: 'POST', body: { rid: rid, fp: FP } }).then(function (r) {
             if (!r.ok) { return handleErr(r); }
             notify('Key Created Successfully');
+            // THE CLAIM ANSWER ALREADY CARRIES THE KEY.
+            //
+            // This used to discard it and wait for a separate refresh() - so
+            // when that follow-up was slow or rate-limited the page kept saying
+            // "0 keys" for minutes after the key existed on the server, and the
+            // visitor pressed the button again thinking it had failed. Paint
+            // it from the answer we already have, then refresh the counters.
+            if (r.keys && r.keys.length) {
+                state = state || {};
+                state.keys = r.keys;
+                render();
+            }
             refresh();
+        }).catch(function () {
+            if (b) { b.disabled = false; b.textContent = '🔑 Get A New Key'; }
         });
     }
 
