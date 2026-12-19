@@ -2782,8 +2782,19 @@ function rewardCallbackPage(origin, verdict, reason, until, remaining, back) {
     const body = ok
         ? '<p class="s">Verified. You can close this tab and return to the reward page.</p>' + backHtml
         : (auto
-            ? '<p class="s">This ad provider confirms your visit on its own server, and no confirmation has arrived for this visit yet.</p>'
-                + '<p class="s">If you finished the ad, give it a few seconds and reopen the reward page - it keeps checking by itself. If the ad was skipped, nothing will be counted.</p>'
+            ? (function () {
+                var other = /^other-step:(\d+)$/.exec(String(reason || ''));
+                if (String(reason) === 'wrong-network') {
+                    return '<p class="s">LootLabs did confirm an ad for this checkpoint, but from a different network than this device.</p>'
+                        + '<p class="s">Open the reward page on the device that ran the ad - a confirmation is tied to the machine that watched it.</p>';
+                }
+                if (other) {
+                    return '<p class="s">LootLabs confirmed <b>checkpoint ' + other[1] + '</b>, but this link belongs to a different checkpoint.</p>'
+                        + '<p class="s">The Lootlabs link has the wrong postback URL: open the other checkpoint in the Rewards tab and paste ITS postback URL into this Lootlabs link.</p>';
+                }
+                return '<p class="s">This ad provider confirms your visit on its own server, and no confirmation has arrived for this visit yet.</p>'
+                    + '<p class="s">If you finished the ad, give it a few seconds and reopen the reward page - it keeps checking by itself. If the ad was skipped, nothing will be counted.</p>';
+            })()
                 + backHtml
             : pending
             ? '<p class="s">Nothing is wrong - this just has not been confirmed yet, and you have NOT been penalised.</p>'
@@ -10698,7 +10709,31 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                                 + (go === 'finish' ? '&go=finish' : '');
                             return new Response(null, { status: 302, headers: { Location: dest, 'Cache-Control': 'no-store' } });
                         }
-                        return rewardCallbackPage(origin, 'auto', '', 0, 0, back + '?rid=' + encodeURIComponent(rid));
+                        // Say WHY nothing was counted instead of one vague
+                        // sentence. These are the two shapes seen in practice:
+                        //
+                        //   wrong-network  LootLabs did confirm an ad for this
+                        //                  checkpoint, but from another IP -
+                        //                  the ad ran on a different device or
+                        //                  network than this one.
+                        //   other-step:N   LootLabs confirmed checkpoint N,
+                        //                  but this link belongs to a different
+                        //                  one: the postback URL pasted into
+                        //                  this Lootlabs link is for step N.
+                        //                  That is a copy/paste mix-up, and it
+                        //                  silently dead-ends the last
+                        //                  checkpoint.
+                        let why = '';
+                        if (pj && pj.verified) {
+                            why = 'wrong-network';
+                        } else {
+                            for (let j = 0; j < (r.checkpoints || []).length; j++) {
+                                if (j === idx) continue;
+                                const other = await readIndexedClick(env, rid, j);
+                                if (other && other.verified) { why = 'other-step:' + (j + 1); break; }
+                            }
+                        }
+                        return rewardCallbackPage(origin, 'auto', why, 0, 0, back + '?rid=' + encodeURIComponent(rid));
                     }
                     ctx.waitUntil(notifyTelemetry(env, {
                         event: 'reward.unverifiable', outcome: 'unverified', rid: rid,

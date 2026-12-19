@@ -239,6 +239,41 @@ check('the key is issued after the verified click',
     } finally { Date.now = realNow; }
 }
 
+// -----------------------------------------------------------------------------
+// A CONFIRMATION THAT LANDED ON THE WRONG CHECKPOINT MUST NOT DEAD-END SILENTLY
+// -----------------------------------------------------------------------------
+// Seen in production: the last checkpoint could never pass because the second
+// Lootlabs link carried checkpoint 1's postback URL. The page now says so.
+{
+    const site = 'https://scripter-coder.github.io/Scripter-s-Obfuscator/';
+    const saveM = await call('POST', '/sh/reward/save', {
+        token,
+        reward: {
+            name: 'Mismatch', keyDurationH: 1, maxKeys: 1, cooldownH: 0,
+            checkpoints: [
+                { id: 'm1', name: 'M1', provider: 'lootlabs', shortUrl: 'https://loot-link.com/s?m1', settings: { apiKey: SECRET } },
+                { id: 'm2', name: 'M2', provider: 'lootlabs', shortUrl: 'https://loot-link.com/s?m2', settings: { apiKey: SECRET } }
+            ]
+        }
+    });
+    const RID3 = saveM.rid;
+    await call('POST', '/sh/reward/start', { rid: RID3, fp: 'fpmismatch01' });
+    const pb3 = await call('GET', '/sh/reward/postback?rid=' + RID3 + '&step=0&key=' + encodeURIComponent(SECRET) + '&click_id=&ip=' + IP + '&unique_id=MISMATCH-1');
+    check('a confirmation for checkpoint 1 is parked', pb3.ok === true);
+
+    const hitM = (idx, ip) => worker.fetch(new Request('https://t.workers.dev/sh/cp/lootlabs?r=' + RID3 + '&i=' + idx + '&site=' + encodeURIComponent(site), {
+        headers: { 'CF-Connecting-IP': ip }
+    }), env, { waitUntil() { } });
+
+    const wrongLink = await (await hitM(1, IP)).text();
+    check('checkpoint 2 says the confirmation was for checkpoint 1',
+        wrongLink.indexOf('checkpoint 1') !== -1 && wrongLink.indexOf('wrong postback URL') !== -1, wrongLink.slice(0, 140));
+
+    const wrongNet = await (await hitM(0, '198.51.100.4')).text();
+    check('a confirmation from another network says so',
+        wrongNet.indexOf('different network') !== -1, wrongNet.slice(0, 140));
+}
+
 console.log('========================================================================');
 console.log(`LOOTLABS FLOW   ${pass} passed, ${fail} failed`);
 console.log('========================================================================');
