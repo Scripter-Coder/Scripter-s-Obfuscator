@@ -247,7 +247,12 @@
             if (step) {
                 html += '<div class="warn" style="background:rgba(108,59,255,0.1);border-color:rgba(108,59,255,0.3);color:#a78bff">'
                     + 'Next up: <strong>' + esc(step.name) + '</strong> (' + esc(step.provider) + ')'
-                    + (step.ready ? '. Click Start, complete the ad, then come back and press Verify.'
+                    + (step.ready
+                        ? (step.provider === 'lootlabs'
+                            // There is no Verify button for Lootlabs - its postback
+                            // does the confirming - so do not tell them to press one.
+                            ? '. Click Start and complete the ad - this page confirms it automatically.'
+                            : '. Click Start, complete the ad, then come back and press Verify.')
                         : '. This checkpoint cannot be verified yet - the owner has not finished setting up ' + esc(step.provider) + '.')
                     + '</div>';
                 if (!step.ready) {
