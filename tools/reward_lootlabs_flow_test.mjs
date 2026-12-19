@@ -154,6 +154,29 @@ const claim = await call('POST', '/sh/reward/claim', { rid: RID, fp: FP });
 check('the key is issued after the verified click',
     claim.ok === true && claim.keys && claim.keys.length === 1 && String(claim.keys[0].key).length >= 32);
 
+// -----------------------------------------------------------------------------
+// A LEFTOVER CLICK FROM AN EARLIER RUN
+// -----------------------------------------------------------------------------
+// LootLabs sends several postbacks per ad session, and a click is only spent
+// when it is the one that completed the step - so an extra verified click with
+// the visitor's IP routinely stays in the index. A later run (including one
+// that never showed an ad) used to consume it. The step must be opened AFTER
+// the click was parked.
+{
+    const start2 = await call('POST', '/sh/reward/start', { rid: RID, fp: FP });
+    check('the step re-opens after the claim', start2.ok === true && start2.step && start2.step.i === 0);
+    const oldId = 'llclick-old';
+    const oldAt = Date.now() - 5000;
+    env.LOADERS_KV._store.set('sh_rclk_' + oldId, JSON.stringify({ r: RID, i: 0, at: oldAt, ip: IP, provider: 'lootlabs', verified: true }));
+    env.LOADERS_KV._store.set('sh_rclki_' + RID + '_0', JSON.stringify({ clickId: oldId, ip: IP, at: oldAt }));
+    const stOld = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=' + FP);
+    check('a click parked BEFORE this step opened does not count', stOld.done === 0, 'done=' + stOld.done);
+    // The same click, parked after the step opened, is a real ad and counts.
+    env.LOADERS_KV._store.set('sh_rclk_' + oldId, JSON.stringify({ r: RID, i: 0, at: Date.now(), ip: IP, provider: 'lootlabs', verified: true }));
+    const stNew = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=' + FP);
+    check('a click parked AFTER it opened does count', stNew.done === 1, 'done=' + stNew.done);
+}
+
 console.log('========================================================================');
 console.log(`LOOTLABS FLOW   ${pass} passed, ${fail} failed`);
 console.log('========================================================================');

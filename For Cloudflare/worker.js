@@ -2616,6 +2616,22 @@ async function completeStepFromProviderClick(env, rid, ip, ses) {
     if (pj.r !== rid || pj.i !== i) return false;
     const clickIp = normalizeIp(pj.ip || pj.indexedIp || '');
     if (!clickIp || clickIp !== normalizeIp(ip)) return false;
+    // A CLICK FROM AN EARLIER RUN IS NOT THIS RUN'S PROOF.
+    //
+    // The index holds the most recent click for (reward, step), and a click is
+    // only spent when it is the one that completed the step. LootLabs sends
+    // SEVERAL postbacks per ad session (one per finished task), and KV is
+    // eventually consistent, so after a completion there is routinely an
+    // extra verified, UNSENT click left in the index. The next run - including
+    // one started by a bypass that never showed an ad - opened the same step
+    // and its poll consumed that leftover, which is exactly "bypassing still
+    // passes checkpoints". Seen live: the indexed click had no spent flag and
+    // carried the same IP hours later.
+    //
+    // The step must have been OPENED after the click was parked. An honest
+    // flow always satisfies that (the ad takes minutes), and the comparison
+    // is skipped if either timestamp is missing so an old session still works.
+    if (Number(pj.at) > 0 && Number(ses.stepAt) > 0 && Number(pj.at) < Number(ses.stepAt)) return false;
 
     let recorded = false;
     let clickId = '';
