@@ -1,0 +1,126 @@
+// =============================================================================
+// THE LOOTLABS FLOW, END TO END
+// =============================================================================
+// LootLabs differs from Linkvertise in one important way: the browser never
+// holds the proof. LootLabs calls the worker's postback URL server-to-server
+// with click_id, ip and unique_id, and the visitor's page learns about it on
+// its next poll (about every 4 seconds).
+//
+// That makes three things load-bearing, and each is checked here:
+//
+//   1. the postback is AUTHENTICATED (the shared secret in the URL). Without
+//      it anyone could complete a checkpoint by calling the URL.
+//   2. it is BOUND TO THE VISITOR by the IP the provider reported. A click
+//      made on one machine must not complete another machine's checkpoint.
+//   3. the parked click is SPENT once - a replayed postback cannot mint a
+//      second key.
+//
+// Nothing here talks to LootLabs: the postback is the documented mechanism
+// and it is what the worker consumes.
+//
+// Run: node tools/reward_lootlabs_flow_test.mjs
+// =============================================================================
+
+import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+
+const ROOT = new URL('..', import.meta.url);
+const worker = (await import(new URL('For Cloudflare/worker.js', ROOT))).default;
+const { OWNER_CODE_PLAIN, OWNER_CODE_HASH } = await import(new URL('tools/owner_code_test_helper.mjs', ROOT));
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail = '') => {
+    if (cond) { console.log('  ok   ' + name); pass++; }
+    else { console.log('  FAIL ' + name + (detail ? ' - ' + detail : '')); fail++; }
+};
+
+function makeKV() {
+    const store = new Map();
+    return {
+        async get(k) { return store.has(k) ? store.get(k) : null; },
+        async put(k, v) { store.set(k, String(v)); },
+        async delete(k) { store.delete(k); },
+        async list(o = {}) {
+            const p = String(o.prefix || '');
+            const names = [...store.keys()].filter(k => k.startsWith(p)).sort();
+            return { keys: names.slice(0, 100).map(name => ({ name })), list_complete: true, cursor: null };
+        },
+        _store: store
+    };
+}
+
+const db = new DatabaseSync(':memory:');
+db.exec(fs.readFileSync(new URL('migrations/0001_init.sql', ROOT), 'utf8'));
+const env = {
+    LOADERS_KV: makeKV(), SH_SETUP_TOKEN: 'SETUP', SH_BASE_URL: 'https://t.workers.dev',
+    SH_OWNER_CODE_HASH: OWNER_CODE_HASH, SH_SESSION_SECRET: 'sess-secret', SH_DB: db
+};
+const IP = '203.0.113.77';
+const call = async (method, path, body, ip = IP) => {
+    const res = await worker.fetch(new Request('https://t.workers.dev' + path, {
+        method, headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+        body: body ? JSON.stringify(body) : undefined
+    }), env, { waitUntil() { } });
+    const text = await res.text();
+    let json; try { json = JSON.parse(text); } catch { json = {}; }
+    return { status: res.status, text, ...json };
+};
+
+console.log('');
+console.log('LOOTLABS FLOW   postback -> visitor poll -> key');
+console.log('-'.repeat(72));
+
+const login = await call('POST', '/sh/login', { code: OWNER_CODE_PLAIN });
+const token = login.token;
+const SECRET = 'LL-SHARED-SECRET';
+const save = await call('POST', '/sh/reward/save', {
+    token,
+    reward: {
+        name: 'LootFlow', keyDurationH: 1, maxKeys: 1, cooldownH: 0,
+        checkpoints: [
+            { id: 'cp_ll', name: 'Loot', provider: 'lootlabs', shortUrl: 'https://loot-link.com/s?abc', settings: { apiKey: SECRET } }
+        ]
+    }
+});
+const RID = save.rid;
+check('the owner publishes a Lootlabs reward', save.ok === true && !!RID);
+
+// The visitor opens the reward page and presses Start.
+const FP = 'fplootvisitor01';
+const start = await call('POST', '/sh/reward/start', { rid: RID, fp: FP });
+check('the Lootlabs step opens for the visitor', start.ok === true && start.step && start.step.provider === 'lootlabs');
+
+// LootLabs finishes the task and calls the postback with the shared secret.
+const pbPath = (click, ip, key = SECRET) => '/sh/reward/postback?rid=' + RID
+    + '&step=0&key=' + encodeURIComponent(key) + '&click_id=' + encodeURIComponent(click)
+    + (ip ? '&ip=' + encodeURIComponent(ip) : '');
+
+const badSecret = await call('GET', pbPath('llclick-bad', IP, 'WRONG'));
+check('a postback with the wrong secret is refused', badSecret.ok === false, badSecret.text.slice(0, 120));
+
+const pb = await call('GET', pbPath('llclick-1', IP));
+check('a postback signed with the checkpoint secret is accepted', pb.ok === true, pb.text.slice(0, 120));
+
+// A different machine polls - the parked click is bound to the reported IP.
+const otherIp = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=fpothervisitor&sid=' + (start.sid || ''), null, '198.51.100.4');
+check('another IP cannot claim the parked click', otherIp.done === 0, 'done=' + otherIp.done);
+
+// The real visitor polls and it counts.
+const st = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=' + FP + '&sid=' + (start.sid || ''));
+check('the visitor poll picks the click up', st.ok === true && st.done === 1 && st.complete === true,
+    JSON.stringify({ done: st.done, complete: st.complete }));
+
+// A replayed postback for the same click id must not open a second session.
+const replay = await call('GET', pbPath('llclick-1', IP));
+check('the same click replayed is not counted again', replay.ok === true && replay.already === true,
+    replay.text.slice(0, 120));
+
+const claim = await call('POST', '/sh/reward/claim', { rid: RID, fp: FP });
+check('the key is issued after the verified click',
+    claim.ok === true && claim.keys && claim.keys.length === 1 && String(claim.keys[0].key).length >= 32);
+
+console.log('========================================================================');
+console.log(`LOOTLABS FLOW   ${pass} passed, ${fail} failed`);
+console.log('========================================================================');
+if (fail) process.exit(1);

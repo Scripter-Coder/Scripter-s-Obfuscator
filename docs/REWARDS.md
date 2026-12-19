@@ -208,6 +208,19 @@ server-to-server GET to your postback url carrying `click_id`, `ip` and
 the secret in the url, so anybody who reads the url out of a support thread
 can forge one. That is why the panel says not to post it publicly.
 
+**What the visitor's page does.** The browser never sees the click id. The
+reward page keeps polling `/sh/reward/state` (about every 4 seconds) and the
+worker completes the open step the first time a parked, verified click from
+the same IP shows up. The Lootlabs link's destination is therefore free: it
+can be the reward page, but the ad still counts if the visitor simply leaves
+the ad tab and the reward page stays open.
+
+**Putting it in your key card.** Make a reward whose ONLY checkpoints are
+Lootlabs ones (a reward with a Linkvertise checkpoint and a Lootlabs one
+requires both, in order - it is not a menu of alternatives), copy its share
+link, and paste it into the Lootlabs entry of the card's `AD_LINKS`. An empty
+entry shows "(Soon)" and refuses to copy instead of copying a dead link.
+
 ### Work.Ink
 
 1. Developer dashboard → generate an **API key**.
