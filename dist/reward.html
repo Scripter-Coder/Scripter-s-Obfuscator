@@ -248,6 +248,16 @@
                     html += '<div class="warn">The owner still needs to finish configuring this provider. '
                         + 'Completing it is not possible until they do, and pretending otherwise would pay out for an ad that never ran.</div>';
                 }
+                // LootLabs confirms the ad by calling the owner's postback URL.
+                // When that call never arrives the page simply never moves,
+                // and the visitor cannot tell "wait a little" from "the owner
+                // forgot the URL". Say which one it is. The worker only sends
+                // this boolean - never the click id or the IP.
+                if (step.provider === 'lootlabs' && shAdOpened === step.i && state.postbackSeen === false) {
+                    html += '<div class="warn">⏳ Waiting for LootLabs to confirm your ad... '
+                        + 'If this does not change within a minute: the owner must put the Postback URL into the LootLabs dashboard for THIS link (Advanced tab), '
+                        + 'with CLICK_ID, IP and UNIQUE_ID enabled. Keep this page open while the ad runs.</div>';
+                }
             }
         }
         if (inCooldown && complete) {
@@ -441,8 +451,12 @@
     // A same-tab placeholder is opened first, because browsers will only honour
     // a real popup opened during the click. Its location is replaced once the
     // worker answers.
+    // Which step's ad this page has opened. Used only to decide whether the
+    // "waiting for the provider" hint is useful yet (see render()).
+    var shAdOpened = -1;
     function onStart() {
         var target = step && step.target;
+        if (target && step) shAdOpened = step.i;
         var w = null;
         if (target) {
             // NO 'noopener' IN THE FEATURES STRING.

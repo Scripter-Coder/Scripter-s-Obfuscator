@@ -2421,6 +2421,21 @@ async function issueRewardKey(env, reward, ses) {
 function reqIp(request) {
     return (request.headers.get('CF-Connecting-IP') || '').slice(0, 64) || '';
 }
+// One spelling for an address, so the same machine compares equal.
+//
+// The provider reports the IP IT saw and Cloudflare reports the IP IT sees;
+// they are the same machine but not always the same string - a port can be
+// appended, IPv6 is case-insensitive and may carry an IPv4-mapped prefix
+// (::ffff:1.2.3.4). A strict string compare treated all of those as a
+// different network and refused an honest completion.
+function normalizeIp(v) {
+    let s = String(v || '').trim().toLowerCase();
+    if (!s) return '';
+    if (s[0] === '[') { const e = s.indexOf(']'); if (e > 0) s = s.slice(1, e); }
+    else if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(s)) s = s.slice(0, s.lastIndexOf(':'));
+    s = s.replace(/^::ffff:/, '');
+    return s;
+}
 
 function reqUa(request) {
     return (request.headers.get('User-Agent') || '').slice(0, 200) || '';
@@ -2599,8 +2614,8 @@ async function completeStepFromProviderClick(env, rid, ip, ses) {
     const pj = await readIndexedClick(env, rid, i);
     if (!pj || !pj.verified) return false;
     if (pj.r !== rid || pj.i !== i) return false;
-    const clickIp = pj.ip || pj.indexedIp || '';
-    if (!clickIp || clickIp !== ip) return false;
+    const clickIp = normalizeIp(pj.ip || pj.indexedIp || '');
+    if (!clickIp || clickIp !== normalizeIp(ip)) return false;
 
     let recorded = false;
     let clickId = '';
@@ -10204,6 +10219,22 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                 if (counted) ses = await loadSes(env, rid, sid0);
             }
 
+            // HAS THE PROVIDER CALLED US YET?
+            //
+            // The ad provider's postback (Lootlabs) is the only signal that the
+            // ad ran, and when it does not arrive there is NOTHING on the page
+            // that changes - the visitor watches an ad, sees no progress, and
+            // has no way to know whether they should wait or whether the URL is
+            // missing in their provider's dashboard. Reporting it turns a
+            // silent stall into a visible one. It is a boolean only: no click
+            // id and no IP leave the worker.
+            let postbackSeen = false;
+            const openIdx = ses ? Number(ses.stepIndex) : -1;
+            if (Number.isInteger(openIdx) && openIdx >= 0) {
+                const idx = await readIndexedClick(env, rid, openIdx);
+                postbackSeen = !!(idx && idx.verified && !idx.spent);
+            }
+
             const total = (r.checkpoints || []).length;
             const done = (ses.done || []).length;
             return jsonResponse({
@@ -10213,7 +10244,8 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                 ok: true, sid: ses.sid, done: done, total: total, doneList: ses.done || [],
                 complete: total > 0 && done >= total,
                 keys: await rewardListKeys(env, rid, ses.sid),
-                cooldownUntil: (ses.lastCompletion || 0) + (r.cooldownH || 0) * 3600000
+                cooldownUntil: (ses.lastCompletion || 0) + (r.cooldownH || 0) * 3600000,
+                postbackSeen: postbackSeen
             });
         }
 
@@ -11098,7 +11130,7 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
     // pj is null when the proof came straight from the visitor's redirect
     // rather than through the postback: there is no parked row to compare
     // against, and the provider did not report an IP either.
-    if (pj && pj.ip && reqIpNow && pj.ip !== reqIpNow) {
+    if (pj && pj.ip && reqIpNow && normalizeIp(pj.ip) !== normalizeIp(reqIpNow)) {
         ctx.waitUntil(notifyTelemetry(env, {
             event: 'reward.rejected', outcome: 'rejected', rid: rid,
             reason: 'ip-mismatch', provider: cp.provider, step: i, at: now
@@ -11265,7 +11297,9 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
 
             const parked = await parkClick(env, clickId, {
                 r: rid, i: i, at: Date.now(),
-                ip: String(body.ip || '').slice(0, 64),
+                // Normalized once, here, so every later comparison is between
+                // the same spelling (see normalizeIp).
+                ip: normalizeIp(body.ip).slice(0, 64),
                 provider: cp.provider, verified: true, detail: verdict.detail
             });
             if (!parked.ok) {

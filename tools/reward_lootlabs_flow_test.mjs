@@ -96,11 +96,20 @@ const pbPath = (click, ip, key = SECRET) => '/sh/reward/postback?rid=' + RID
     + '&step=0&key=' + encodeURIComponent(key) + '&click_id=' + encodeURIComponent(click)
     + (ip ? '&ip=' + encodeURIComponent(ip) : '');
 
+const before = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=' + FP + '&sid=' + (start.sid || ''));
+check('the page is told no postback has arrived yet', before.postbackSeen === false,
+    'postbackSeen=' + before.postbackSeen);
+
 const badSecret = await call('GET', pbPath('llclick-bad', IP, 'WRONG'));
 check('a postback with the wrong secret is refused', badSecret.ok === false, badSecret.text.slice(0, 120));
 
 const pb = await call('GET', pbPath('llclick-1', IP));
 check('a postback signed with the checkpoint secret is accepted', pb.ok === true, pb.text.slice(0, 120));
+
+// The provider may spell the address differently (IPv4-mapped IPv6 form).
+const mapped = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=' + FP + '&sid=' + (start.sid || ''), null, '::ffff:' + IP);
+check('an IPv4-mapped IPv6 form of the same address still matches', mapped.done === 1,
+    'done=' + mapped.done);
 
 // A different machine polls - the parked click is bound to the reported IP.
 const otherIp = await call('GET', '/sh/reward/state?rid=' + RID + '&fp=fpothervisitor&sid=' + (start.sid || ''), null, '198.51.100.4');
