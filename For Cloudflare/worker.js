@@ -2527,6 +2527,21 @@ const RCLKI_PREFIX = 'sh_rclki_';
 
 function clickIndexKey(rid, idx) { return RCLKI_PREFIX + rid + '_' + idx; }
 
+// The index for a confirmation that does NOT name a checkpoint.
+//
+// LootLabs' Postback field lives on the ACCOUNT-wide Advanced page (next to
+// the account API key), not on each link - so there is exactly one URL for the
+// whole account and it cannot carry step=0 for one checkpoint and step=1 for
+// another. In that mode the click is filed per reward + per IP instead: the
+// postback IP is the visitor's own address, so the visitor's poll looks up
+// its own entry and two visitors never overwrite each other.
+function clickAutoIndexKey(rid, ip) {
+    const s = normalizeIp(ip) || 'none';
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) + s.charCodeAt(i)) >>> 0;
+    return RCLKI_PREFIX + rid + '_auto_' + h.toString(36);
+}
+
 async function parkClick(env, clickId, rec) {
     if (!env.LOADERS_KV || !clickId) return { ok: false, reason: 'no-click-id' };
     const key = RCLICK_PREFIX + clickId;
@@ -2535,7 +2550,9 @@ async function parkClick(env, clickId, rec) {
         if (existing) return { ok: false, reason: 'click-replayed' };
         await env.LOADERS_KV.put(key, JSON.stringify(rec), { expirationTtl: 7200 });
         // The index is a pointer, not the proof. It points at the click row.
-        await env.LOADERS_KV.put(clickIndexKey(rec.r, rec.i),
+        // A step of -1 means "no checkpoint named" (account-wide postback).
+        const idxKey = Number(rec.i) >= 0 ? clickIndexKey(rec.r, rec.i) : clickAutoIndexKey(rec.r, rec.ip);
+        await env.LOADERS_KV.put(idxKey,
             JSON.stringify({ clickId: clickId, ip: rec.ip || '', at: rec.at || Date.now() }),
             { expirationTtl: 7200 });
     } catch (e) {
@@ -2555,11 +2572,11 @@ async function readParkedClick(env, clickId) {
     } catch (e) { return null; }
 }
 
-// The click the provider most recently left for THIS step, if any.
-async function readIndexedClick(env, rid, idx) {
+// One index entry -> the click it points at, or null.
+async function readIndexKey(env, idxKey) {
     if (!env.LOADERS_KV) return null;
     try {
-        const raw = await env.LOADERS_KV.get(clickIndexKey(rid, idx));
+        const raw = await env.LOADERS_KV.get(idxKey);
         if (!raw) return null;
         const ptr = JSON.parse(raw);
         if (!ptr || !ptr.clickId) return null;
@@ -2573,6 +2590,16 @@ async function readIndexedClick(env, rid, idx) {
         row.clickId = String(ptr.clickId || '');
         return row;
     } catch (e) { return null; }
+}
+
+// The click the provider most recently left for THIS step, if any.
+function readIndexedClick(env, rid, idx) {
+    return readIndexKey(env, clickIndexKey(rid, idx));
+}
+
+// The account-wide confirmation for this reward and this visitor's network.
+function readAutoClick(env, rid, ip) {
+    return readIndexKey(env, clickAutoIndexKey(rid, ip));
 }
 
 async function spendParkedClick(env, clickId) {
@@ -2610,14 +2637,31 @@ async function spendParkedClick(env, clickId) {
 //
 // Without the IP there is no binding, and nothing is counted - a click that
 // cannot be tied to a machine cannot be tied to a visitor.
-async function completeStepFromProviderClick(env, rid, ip, ses) {
+async function completeStepFromProviderClick(env, rid, ip, ses, reward) {
     if (!ses || !ip) return false;
     const i = Number(ses.stepIndex);
     if (!Number.isInteger(i) || i < 0) return false;
     if ((ses.done || []).indexOf(i) !== -1) return false;
-    const pj = await readIndexedClick(env, rid, i);
+    let pj = await readIndexedClick(env, rid, i);
+    let fromAuto = false;
+    if (!pj) {
+        // The account-wide postback does not name a checkpoint. Its click is
+        // filed under reward+IP and may only complete a server-confirmed
+        // provider - never a provider whose proof is supposed to come from the
+        // browser (Linkvertise), or a Lootlabs confirmation could finish a
+        // Linkvertise checkpoint without its ad.
+        pj = await readAutoClick(env, rid, ip);
+        fromAuto = !!pj;
+        if (fromAuto) {
+            const cp = reward && (reward.checkpoints || [])[i];
+            if (!cp || cp.provider !== 'lootlabs') return false;
+        }
+    }
     if (!pj || !pj.verified) return false;
-    if (pj.r !== rid || pj.i !== i) return false;
+    if (pj.r !== rid) return false;
+    // An account-wide confirmation carries no checkpoint number (i = -1); it
+    // is tied to the open step by the caller's provider check above.
+    if (!fromAuto && pj.i !== i) return false;
     const clickIp = normalizeIp(pj.ip || pj.indexedIp || '');
     if (!clickIp || clickIp !== normalizeIp(ip)) return false;
     // A CLICK FROM AN EARLIER RUN IS NOT THIS RUN'S PROOF.
@@ -10261,7 +10305,7 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
             // submit. The click is bound to the visitor by the IP the provider
             // reported, and this poll is where it is picked up.
             if (ses && (ses.done || []).length < (r.checkpoints || []).length) {
-                const counted = await completeStepFromProviderClick(env, rid, ip, ses);
+                const counted = await completeStepFromProviderClick(env, rid, ip, ses, r);
                 if (counted) ses = await loadSes(env, rid, sid0);
             }
 
@@ -10699,7 +10743,10 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                     //     ran, so no postback, so nothing to count. The page
                     //     says so instead of pretending.
                     if (cp.provider === 'lootlabs') {
-                        const pj = await readIndexedClick(env, rid, idx);
+                        let pj = await readIndexedClick(env, rid, idx);
+                        // The account-wide postback does not name a checkpoint;
+                        // its click is filed per reward + IP.
+                        if (!pj) pj = await readAutoClick(env, rid, reqIp(request));
                         const clickIp = normalizeIp(pj && (pj.ip || pj.indexedIp));
                         const sameNet = !!(pj && pj.verified && clickIp && clickIp === normalizeIp(reqIp(request)));
                         if (sameNet) {
@@ -11196,7 +11243,18 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
         if (pj.spent) {
             return jsonResponse({ ok: false, error: 'That click has already been used.' });
         }
-        if (pj.r !== rid || pj.i !== i) {
+        // An account-wide postback parks its click with i = -1 (it cannot
+        // name a checkpoint). It may only finish a Lootlabs step - never a
+        // provider whose proof is supposed to come from the browser.
+        const autoClick = Number(pj.i) < 0;
+        if (pj.r !== rid) {
+            return jsonResponse({ ok: false, error: 'That click belongs to a different checkpoint.' });
+        }
+        if (autoClick) {
+            if (!cp || cp.provider !== 'lootlabs') {
+                return jsonResponse({ ok: false, error: 'That confirmation belongs to a different checkpoint.' });
+            }
+        } else if (pj.i !== i) {
             return jsonResponse({ ok: false, error: 'That click belongs to a different checkpoint.' });
         }
         // Same rule as the poll: a click parked BEFORE this step was opened
@@ -11387,11 +11445,19 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
                 };
             }
             const rid = String(body.rid || '').slice(0, 40);
-            const i = Number(body.step);
-            if (!rid || !Number.isInteger(i)) return jsonResponse({ ok: false, error: 'bad request' }, 400);
+            // NO STEP = THE ACCOUNT-WIDE POSTBACK.
+            //
+            // LootLabs' Postback field is on the account Advanced page (next
+            // to the account API key), so one URL serves every checkpoint and
+            // cannot name one. The click is filed per reward + IP and may only
+            // complete a Lootlabs checkpoint (see completeStepFromProviderClick).
+            const stepRaw = String(body.step == null ? '' : body.step).trim();
+            const autoStep = stepRaw === '' || stepRaw === 'auto';
+            const i = autoStep ? -1 : Number(stepRaw);
+            if (!rid || (!autoStep && !Number.isInteger(i))) return jsonResponse({ ok: false, error: 'bad request' }, 400);
             const r = await loadReward(env, rid);
-            if (!r || !(r.checkpoints || [])[i]) return jsonResponse({ ok: false, error: 'unknown step' }, 400);
-            const cp = r.checkpoints[i];
+            if (!r || (!autoStep && !(r.checkpoints || [])[i])) return jsonResponse({ ok: false, error: 'unknown step' }, 400);
+            const cp = autoStep ? null : r.checkpoints[i];
             // UNIQUE_ID IS A VALID PROOF ID WHEN CLICK_ID IS EMPTY.
             //
             // Observed in production from LootLabs itself:
@@ -11414,22 +11480,45 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
             // LootLabs, the auth token for a provider that uses one - because
             // the owner already had to paste one of them for this checkpoint.
             const presented = String(body.key || '').slice(0, 200);
-            const st = cp.settings || {};
-            const expected = String(st.apiKey || st.authToken || '').slice(0, 200);
-            if (!expected || !presented || !hashEqual(presented, expected)) {
+            // With no step named, the key is accepted if it matches ANY
+            // checkpoint's stored credential: the owner has one account-wide
+            // key, and a postback that cannot name a checkpoint cannot be
+            // matched against one either.
+            let expected = cp ? String((cp.settings || {}).apiKey || (cp.settings || {}).authToken || '').slice(0, 200) : '';
+            if (autoStep && !expected) {
+                for (const c of (r.checkpoints || [])) {
+                    const k = String((c.settings || {}).apiKey || (c.settings || {}).authToken || '');
+                    if (k) { expected = k.slice(0, 200); break; }
+                }
+            }
+            let keyOk = !!(expected && presented && hashEqual(presented, expected));
+            if (!keyOk && autoStep) {
+                // Try every checkpoint, not just the first non-empty one.
+                for (const c of (r.checkpoints || [])) {
+                    const k = String((c.settings || {}).apiKey || (c.settings || {}).authToken || '').slice(0, 200);
+                    if (k && hashEqual(presented, k)) { keyOk = true; break; }
+                }
+            }
+            if (!keyOk) {
                 ctx.waitUntil(notifyTelemetry(env, {
                     event: 'reward.rejected', outcome: 'rejected', rid: rid,
-                    reason: 'postback-unauthenticated', provider: cp.provider, step: i, at: Date.now()
+                    reason: 'postback-unauthenticated', provider: (cp && cp.provider) || 'auto', step: i, at: Date.now()
                 }));
                 return jsonResponse({ ok: false, error: 'postback not authenticated' }, 403);
             }
 
-            const verdict = await verifyProvider(cp, {
-                clickId: clickId,
-                ip: String(body.ip || '').slice(0, 64),
-                elapsedMs: null,
-                postback: true
-            });
+            // There is no checkpoint to ask the provider about in auto mode:
+            // the authenticated postback IS the proof, exactly as it is for
+            // Lootlabs on the per-step path.
+            let verdict = { ok: true, detail: 'postback:auto' };
+            if (cp) {
+                verdict = await verifyProvider(cp, {
+                    clickId: clickId,
+                    ip: String(body.ip || '').slice(0, 64),
+                    elapsedMs: null,
+                    postback: true
+                });
+            }
             if (!verdict.ok) {
                 return jsonResponse({ ok: false, error: verdict.reason }, isTransientReason(verdict.reason) ? 202 : 400);
             }
@@ -11439,7 +11528,7 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
                 // Normalized once, here, so every later comparison is between
                 // the same spelling (see normalizeIp).
                 ip: normalizeIp(body.ip).slice(0, 64),
-                provider: cp.provider, verified: true, detail: verdict.detail
+                provider: (cp && cp.provider) || 'auto', verified: true, detail: verdict.detail
             });
             if (!parked.ok) {
                 // The same click reported twice is not an error worth failing

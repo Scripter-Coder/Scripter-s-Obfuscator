@@ -986,8 +986,13 @@ function postbackUrl(rid, index, provider, apiKey) {
         // The provider calls us. The key travels in the url and is checked
         // against the one stored for this checkpoint, so the postback cannot be
         // forged by anyone who has read it out of a support thread.
+        //
+        // NO step=: Lootlabs' Postback field is on the ACCOUNT-wide Advanced
+        // page, so one URL serves every checkpoint and cannot name one. The
+        // worker files the click per reward + IP and ties it to whichever
+        // checkpoint the visitor has open.
         return worker + '/sh/reward/postback'
-            + '?rid=' + encodeURIComponent(rid) + '&step=' + encodeURIComponent(index)
+            + '?rid=' + encodeURIComponent(rid)
             + '&key=' + encodeURIComponent(apiKey || '');
     }
     return worker + '/sh/cp/' + encodeURIComponent(provider || 'test')
@@ -1013,7 +1018,7 @@ function postbackPanelHtml(rid, index, provider, st) {
     var where = provider === 'linkvertise'
         ? 'Linkvertise &rarr; your link &rarr; <b>Direct Link</b> (the target URL)'
         : provider === 'lootlabs'
-            ? 'LootLabs &rarr; your link &rarr; <b>Advanced</b> tab &rarr; the Postback URL field (NOT the link destination)'
+            ? 'LootLabs dashboard &rarr; <b>Advanced</b> (account-wide - the SAME URL for every checkpoint) &rarr; the Postback URL field (NOT the link destination)'
             : 'Work.Ink &rarr; the postback URL on your link';
     var what = provider === 'lootlabs'
         ? 'LootLabs calls this URL itself when somebody finishes a task, sending the click id and the IP. Turn on <b>CLICK_ID</b>, <b>IP</b> and <b>UNIQUE_ID</b> on that page, or the click cannot be tied to a visitor. '

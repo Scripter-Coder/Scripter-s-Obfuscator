@@ -274,6 +274,45 @@ check('the key is issued after the verified click',
         wrongNet.indexOf('different network') !== -1, wrongNet.slice(0, 140));
 }
 
+// -----------------------------------------------------------------------------
+// THE ACCOUNT-WIDE POSTBACK (no step= in the URL)
+// -----------------------------------------------------------------------------
+// Lootlabs' Postback field lives on the account Advanced page, so one URL
+// serves every checkpoint and cannot name one. It must complete the open
+// Lootlabs step - and it must NEVER complete a Linkvertise step, whose proof
+// is supposed to come from the browser.
+{
+    const saveA = await call('POST', '/sh/reward/save', {
+        token,
+        reward: {
+            name: 'AutoStep', keyDurationH: 1, maxKeys: 1, cooldownH: 0,
+            checkpoints: [
+                { id: 'a1', name: 'A1', provider: 'lootlabs', shortUrl: 'https://loot-link.com/s?a1', settings: { apiKey: SECRET } },
+                { id: 'a2', name: 'A2', provider: 'linkvertise', shortUrl: 'https://direct-link.net/a2', settings: { authToken: SECRET } }
+            ]
+        }
+    });
+    const RID4 = saveA.rid;
+    const FP4 = 'fpautovisitor01';
+    const s1 = await call('POST', '/sh/reward/start', { rid: RID4, fp: FP4 });
+    check('the auto-step reward opens checkpoint 1', s1.ok === true && s1.step && s1.step.i === 0);
+
+    const pbA = await call('GET', '/sh/reward/postback?rid=' + RID4 + '&key=' + encodeURIComponent(SECRET) + '&click_id=&ip=' + IP + '&unique_id=AUTO-1');
+    check('an account-wide postback (no step) is accepted', pbA.ok === true, pbA.text.slice(0, 120));
+
+    const st1 = await call('GET', '/sh/reward/state?rid=' + RID4 + '&fp=' + FP4);
+    check('it completes the open Lootlabs checkpoint', st1.done === 1, 'done=' + st1.done);
+
+    const s2 = await call('POST', '/sh/reward/start', { rid: RID4, fp: FP4 });
+    check('checkpoint 2 is now open', s2.ok === true && s2.step && s2.step.i === 1);
+
+    const pbA2 = await call('GET', '/sh/reward/postback?rid=' + RID4 + '&key=' + encodeURIComponent(SECRET) + '&click_id=&ip=' + IP + '&unique_id=AUTO-2');
+    check('a second account-wide postback is accepted', pbA2.ok === true, pbA2.text.slice(0, 120));
+
+    const st2 = await call('GET', '/sh/reward/state?rid=' + RID4 + '&fp=' + FP4);
+    check('but it does NOT complete the Linkvertise checkpoint', st2.done === 1, 'done=' + st2.done);
+}
+
 console.log('========================================================================');
 console.log(`LOOTLABS FLOW   ${pass} passed, ${fail} failed`);
 console.log('========================================================================');
