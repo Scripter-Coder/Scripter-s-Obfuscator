@@ -1019,7 +1019,35 @@ function postbackPanelHtml(rid, index, provider, st) {
         ? 'LootLabs calls this URL itself when somebody finishes a task, sending the click id and the IP. Turn on <b>CLICK_ID</b>, <b>IP</b> and <b>UNIQUE_ID</b> on that page, or the click cannot be tied to a visitor. '
         + '<b>This URL contains your API key</b> - it is the secret that proves the postback came from LootLabs. Do not post it publicly, and do not paste it anywhere except their dashboard.'
         : 'The provider sends the visitor back here when the ad finishes, and that is what counts the checkpoint.';
-    return '<div class="form-group"><label>Postback URL &mdash; paste this into ' + label + '</label>'
+    // THE DESTINATION URLS, for a provider that confirms server-to-server.
+    //
+    // The postback above tells the worker the ad ran; the LINK DESTINATION is
+    // where the visitor lands afterwards. Pointing it here is what turns the
+    // return into a real pass/fail page: the worker finds the parked click,
+    // hands it to reward.html as `resume`, and the page counts it and moves on
+    // to the next checkpoint - or to the finish, if this is the last one.
+    // A bypass skipped the ad, so no click was parked, so the page says the
+    // checkpoint is not confirmed.
+    var destHtml = '';
+    if (provider === 'lootlabs') {
+        var siteBase = window.location.origin + window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/') + 1);
+        var wBase = (window.SH_STATS_ENDPOINT || '').replace(/\/+$/, '');
+        var destOf = function (go) {
+            return wBase + '/sh/cp/lootlabs?r=' + encodeURIComponent(rid)
+                + '&i=' + encodeURIComponent(index)
+                + '&site=' + encodeURIComponent(siteBase)
+                + (go === 'finish' ? '&go=finish' : '');
+        };
+        destHtml = '<div class="form-group"><label>Link destination &mdash; choose what comes after this checkpoint</label>'
+            + '<div class="field-hint" style="margin-bottom:6px">Paste ONE of these into the Lootlabs link as its <b>Destination URL</b>.</div>'
+            + '<div class="field-hint"><b>&#9654; Continue to the next checkpoint</b></div>'
+            + '<input type="text" readonly value="' + escAttr(destOf('next')) + '" onclick="this.select()" style="font-family:monospace;font-size:11px">'
+            + '<div class="field-hint" style="margin-top:8px"><b>&#127937; Go to the finish page</b> (use on the LAST checkpoint)</div>'
+            + '<input type="text" readonly value="' + escAttr(destOf('finish')) + '" onclick="this.select()" style="font-family:monospace;font-size:11px">'
+            + '<div class="field-hint">After the ad the visitor lands here: a passed checkpoint is counted and continues, a skipped ad is not.</div></div>';
+    }
+    return destHtml
+        + '<div class="form-group"><label>Postback URL &mdash; paste this into ' + label + '</label>'
         + '<input type="text" id="cpPostbackUrl" readonly value="' + escAttr(url) + '" onclick="this.select()" style="font-family:monospace;font-size:11px">'
         + '<div class="field-hint">Put this in '
         + where

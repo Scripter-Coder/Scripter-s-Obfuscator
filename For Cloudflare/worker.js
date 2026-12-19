@@ -2567,6 +2567,10 @@ async function readIndexedClick(env, rid, idx) {
         if (!row) return null;
         if (row.spent) return null;
         row.indexedIp = ptr.ip || '';
+        // The click id travels with the row because the index is the only place
+        // that has it (the row itself is keyed BY it). The destination page
+        // hands it to reward.html as `resume`.
+        row.clickId = String(ptr.clickId || '');
         return row;
     } catch (e) { return null; }
 }
@@ -2737,7 +2741,7 @@ function shEncryptForLoader(text, key) {
     return btoa(bin);
 }
 
-function rewardCallbackPage(origin, verdict, reason, until, remaining) {
+function rewardCallbackPage(origin, verdict, reason, until, remaining, back) {
     const ok = verdict === 'ok';
     // "UNVERIFIED YET" IS ITS OWN OUTCOME, AND IT IS NOT AN ACCUSATION.
     //
@@ -2767,13 +2771,20 @@ function rewardCallbackPage(origin, verdict, reason, until, remaining) {
     const left = until ? fmtMins(until - Date.now()) : '';
     const title = ok
         ? (remaining > 0 ? ('Checkpoint done - ' + remaining + ' to go') : 'All checkpoints complete')
-        : (auto ? 'Nothing to press - this confirms automatically'
+        : (auto ? 'This checkpoint is not confirmed yet'
             : (pending ? 'Not verified yet' : (unverifiable ? 'This checkpoint cannot be verified' : 'Checkpoint could not be verified')));
+    // Only a same-site path is ever linked, so the page cannot be used as an
+    // open redirect even though `site` came from the query string.
+    const backSafe = (typeof back === 'string' && /^https?:\/\//i.test(back)) ? back : '';
+    const backHtml = backSafe
+        ? '<p class="s"><a href="' + backSafe.replace(/"/g, '&quot;') + '" style="color:#a78bff">Return to the reward page</a></p>'
+        : '';
     const body = ok
-        ? '<p class="s">Verified. You can close this tab and return to the reward page.</p>'
+        ? '<p class="s">Verified. You can close this tab and return to the reward page.</p>' + backHtml
         : (auto
-            ? '<p class="s">This ad provider confirms your visit on its own server, so there is no click id in this link and nothing for you to submit.</p>'
-                + '<p class="s">Go back to the reward page and keep it open for a few seconds - it will update by itself after the ad finishes.</p>'
+            ? '<p class="s">This ad provider confirms your visit on its own server, and no confirmation has arrived for this visit yet.</p>'
+                + '<p class="s">If you finished the ad, give it a few seconds and reopen the reward page - it keeps checking by itself. If the ad was skipped, nothing will be counted.</p>'
+                + backHtml
             : pending
             ? '<p class="s">Nothing is wrong - this just has not been confirmed yet, and you have NOT been penalised.</p>'
             // The reason is shown here too. It is the worker's own verdict, not
@@ -10662,11 +10673,32 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                 if (!clickId) {
                     // LootLabs never sends a click id to the browser - its
                     // proof is the authenticated postback - so this is the
-                    // normal shape for it, not a configuration fault. Telling
-                    // the visitor (and the owner) otherwise sends them hunting
-                    // for a setting that is already correct.
+                    // normal shape for it, not a configuration fault.
+                    //
+                    // This URL is meant to be the Lootlabs link's DESTINATION:
+                    // the visitor lands here after the ad. The provider has
+                    // already parked its click for this step (server-to-
+                    // server), so the page looks it up:
+                    //
+                    //   found, same network -> hand it to reward.html as
+                    //     `resume`. The page submits it against its own
+                    //     session, which counts the checkpoint and moves on to
+                    //     the next one (or the finish).
+                    //   not found -> this is what a bypass looks like: no ad
+                    //     ran, so no postback, so nothing to count. The page
+                    //     says so instead of pretending.
                     if (cp.provider === 'lootlabs') {
-                        return rewardCallbackPage(origin, 'auto', '');
+                        const pj = await readIndexedClick(env, rid, idx);
+                        const clickIp = normalizeIp(pj && (pj.ip || pj.indexedIp));
+                        const sameNet = !!(pj && pj.verified && clickIp && clickIp === normalizeIp(reqIp(request)));
+                        if (sameNet) {
+                            const go = String(url.searchParams.get('go') || '').slice(0, 10);
+                            const dest = back + '?rid=' + encodeURIComponent(rid)
+                                + '&resume=' + encodeURIComponent(pj.clickId || '')
+                                + (go === 'finish' ? '&go=finish' : '');
+                            return new Response(null, { status: 302, headers: { Location: dest, 'Cache-Control': 'no-store' } });
+                        }
+                        return rewardCallbackPage(origin, 'auto', '', 0, 0, back + '?rid=' + encodeURIComponent(rid));
                     }
                     ctx.waitUntil(notifyTelemetry(env, {
                         event: 'reward.unverifiable', outcome: 'unverified', rid: rid,
@@ -11131,6 +11163,12 @@ if (url.pathname === '/sh/reward/complete' && request.method === 'POST') {
         }
         if (pj.r !== rid || pj.i !== i) {
             return jsonResponse({ ok: false, error: 'That click belongs to a different checkpoint.' });
+        }
+        // Same rule as the poll: a click parked BEFORE this step was opened
+        // belongs to an earlier run. Without this, the destination page's
+        // `resume` handoff would be a second way to spend a leftover click.
+        if (Number(pj.at) > 0 && Number(ses.stepAt) > 0 && Number(pj.at) < Number(ses.stepAt)) {
+            return jsonResponse({ ok: false, error: 'That confirmation is from an earlier session - complete the ad again.' }, 400);
         }
         // A parked click is a click the provider already confirmed, so the
         // count of failed proofs goes back to zero.

@@ -138,10 +138,15 @@
         var pv = QSP.get(PROOF_PARAMS[pi]);
         if (pv) { RESUME = pv; break; }
     }
+    // Set by the destination page when the owner marked this checkpoint as the
+    // last one ("finish" instead of "continue"). It changes only the messaging
+    // after a counted checkpoint - never what counts.
+    var GO = QSP.get('go') || '';
     if (RESUME) {
         try {
             var u = new URL(location.href);
             for (var pi2 = 0; pi2 < PROOF_PARAMS.length; pi2++) u.searchParams.delete(PROOF_PARAMS[pi2]);
+            u.searchParams.delete('go');
             history.replaceState(null, '', u.toString());
         } catch (e) { /* older browsers keep the parameter; it is single use anyway */ }
     }
@@ -703,8 +708,11 @@
                 if (res && res.ok) {
                     notify('Checkpoint counted');
                     refresh().then(function () {
-                        if (state && state.complete) stopPolling();
-                        else if (state && !state.complete) {
+                        if (state && state.complete) { stopPolling(); notify('🏁 Finish line - claim your key below'); return; }
+                        // The owner marked this checkpoint as the last one: do not
+                        // push the visitor into another ad automatically.
+                        if (GO === 'finish') { notify('🏁 Finish line reached'); return; }
+                        if (state && !state.complete) {
                             api('/sh/reward/start', { method: 'POST', body: { rid: rid, fp: FP } }).then(function (n) {
                                 if (n.ok && n.step) step = n.step;
                                 render();

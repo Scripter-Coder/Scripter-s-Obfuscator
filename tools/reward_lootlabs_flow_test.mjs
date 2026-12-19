@@ -177,6 +177,68 @@ check('the key is issued after the verified click',
     check('a click parked AFTER it opened does count', stNew.done === 1, 'done=' + stNew.done);
 }
 
+// -----------------------------------------------------------------------------
+// THE LINK DESTINATION: the pass/fail page
+// -----------------------------------------------------------------------------
+// The owner pastes this URL as the Lootlabs link destination. After the ad the
+// visitor lands on it; a parked confirmation means pass (and it continues),
+// no confirmation means a skipped ad - and it must NOT count.
+{
+    // A real ad takes minutes; the dwell floor refuses an instant completion.
+    // Move the clock instead of sleeping.
+    const realNow = Date.now;
+    let clock = realNow();
+    Date.now = () => clock;
+    try {
+    const saveD = await call('POST', '/sh/reward/save', {
+        token,
+        reward: {
+            name: 'DestTest', keyDurationH: 1, maxKeys: 1, cooldownH: 0,
+            checkpoints: [{ id: 'cp_d', name: 'D', provider: 'lootlabs', shortUrl: 'https://loot-link.com/s?dest', settings: { apiKey: SECRET } }]
+        }
+    });
+    const RID2 = saveD.rid;
+    const FP2 = 'fpdestvisitor01';
+    const startD = await call('POST', '/sh/reward/start', { rid: RID2, fp: FP2 });
+    check('the destination reward opens', startD.ok === true, startD.text.slice(0, 100));
+
+    const site = 'https://scripter-coder.github.io/Scripter-s-Obfuscator/';
+    const destPath = '/sh/cp/lootlabs?r=' + RID2 + '&i=0&site=' + encodeURIComponent(site);
+    const hit = () => worker.fetch(new Request('https://t.workers.dev' + destPath, {
+        headers: { 'CF-Connecting-IP': IP }
+    }), env, { waitUntil() { } });
+
+    const noProof = await hit();
+    const noProofBody = await noProof.text();
+    check('without a confirmation the destination says it is not confirmed',
+        noProof.status === 200 && /not confirmed/i.test(noProofBody), noProofBody.slice(0, 100));
+    check('and it links back to the reward page', noProofBody.indexOf('Return to the reward page') !== -1);
+
+    const pb2 = await call('GET', '/sh/reward/postback?rid=' + RID2 + '&step=0&key=' + encodeURIComponent(SECRET) + '&click_id=&ip=' + IP + '&unique_id=DEST-UNIQ-1');
+    check('the confirmation is parked', pb2.ok === true, pb2.text.slice(0, 100));
+
+    const passed = await hit();
+    const loc = passed.headers.get('Location') || '';
+    check('a passed checkpoint redirects back to the reward page with resume',
+        passed.status === 302 && loc.indexOf('resume=DEST-UNIQ-1') !== -1, passed.status + ' ' + loc);
+
+    clock += 61000; // the ad takes time
+    const done = await call('POST', '/sh/reward/complete', { rid: RID2, fp: FP2, sid: startD.sid, clickId: 'DEST-UNIQ-1' });
+    check('the resume count completes the checkpoint', done.ok === true && done.done === 1, done.text.slice(0, 100));
+
+    // A click left over from an earlier run must not work through `resume`.
+    await call('POST', '/sh/reward/claim', { rid: RID2, fp: FP2 });
+    const startAgain = await call('POST', '/sh/reward/start', { rid: RID2, fp: FP2 });
+    env.LOADERS_KV._store.set('sh_rclk_STALE-1', JSON.stringify({
+        r: RID2, i: 0, at: clock - 5000, ip: IP, provider: 'lootlabs', verified: true
+    }));
+    clock += 61000;
+    const stale = await call('POST', '/sh/reward/complete', { rid: RID2, fp: FP2, sid: startAgain.sid, clickId: 'STALE-1' });
+    check('a resume with a click from an earlier run is refused',
+        stale.ok === false && /earlier session/.test(String(stale.error || '')), stale.text.slice(0, 120));
+    } finally { Date.now = realNow; }
+}
+
 console.log('========================================================================');
 console.log(`LOOTLABS FLOW   ${pass} passed, ${fail} failed`);
 console.log('========================================================================');
