@@ -2744,13 +2744,21 @@ function rewardCallbackPage(origin, verdict, reason, until, remaining) {
     // completed by anybody. The page has to say that, because the alternative
     // is the visitor bouncing between the provider and this site forever.
     const unverifiable = verdict === 'unverifiable';
+    // A postback-only provider (LootLabs) never puts a click id in a browser
+    // link. Reaching this page for one is not a misconfiguration - the ad is
+    // confirmed server-to-server - so it must not be shown as an error.
+    const auto = verdict === 'auto';
     const left = until ? fmtMins(until - Date.now()) : '';
     const title = ok
         ? (remaining > 0 ? ('Checkpoint done - ' + remaining + ' to go') : 'All checkpoints complete')
-        : (pending ? 'Not verified yet' : (unverifiable ? 'This checkpoint cannot be verified' : 'Checkpoint could not be verified'));
+        : (auto ? 'Nothing to press - this confirms automatically'
+            : (pending ? 'Not verified yet' : (unverifiable ? 'This checkpoint cannot be verified' : 'Checkpoint could not be verified')));
     const body = ok
         ? '<p class="s">Verified. You can close this tab and return to the reward page.</p>'
-        : (pending
+        : (auto
+            ? '<p class="s">This ad provider confirms your visit on its own server, so there is no click id in this link and nothing for you to submit.</p>'
+                + '<p class="s">Go back to the reward page and keep it open for a few seconds - it will update by itself after the ad finishes.</p>'
+            : pending
             ? '<p class="s">Nothing is wrong - this just has not been confirmed yet, and you have NOT been penalised.</p>'
             // The reason is shown here too. It is the worker's own verdict, not
             // an accusation, and it is the difference between "too fast, wait"
@@ -2784,7 +2792,7 @@ function rewardCallbackPage(origin, verdict, reason, until, remaining) {
         + '.s{color:#8888aa;font-size:13px;line-height:1.6;margin-top:10px}'
         + '.r{color:#ff6b6b;font-family:ui-monospace,monospace;font-size:12px;margin-top:12px;word-break:break-all}'
         + '</style></head><body><div class="c">'
-        + '<div class="i">' + (ok ? '✅' : (pending ? '⏳' : '⚠️')) + '</div>'
+        + '<div class="i">' + (ok ? '✅' : ((pending || auto) ? '⏳' : '⚠️')) + '</div>'
         + '<h1>' + title + '</h1>' + body
         + '</div></body></html>',
         { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }
@@ -10636,6 +10644,14 @@ if (url.pathname === '/sh/user-me' && request.method === 'GET') {
                 // the owner is told in the panel, instead of the visitor
                 // discovering it by looping.
                 if (!clickId) {
+                    // LootLabs never sends a click id to the browser - its
+                    // proof is the authenticated postback - so this is the
+                    // normal shape for it, not a configuration fault. Telling
+                    // the visitor (and the owner) otherwise sends them hunting
+                    // for a setting that is already correct.
+                    if (cp.provider === 'lootlabs') {
+                        return rewardCallbackPage(origin, 'auto', '');
+                    }
                     ctx.waitUntil(notifyTelemetry(env, {
                         event: 'reward.unverifiable', outcome: 'unverified', rid: rid,
                         reason: 'no-click-id', provider: provider, step: idx, at: now

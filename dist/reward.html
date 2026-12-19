@@ -236,7 +236,13 @@
                 // Verify is what comes back afterwards and asks the worker
                 // whether it counts. Folding them into one button is what let
                 // the old flow complete a checkpoint on a timer.
-                + (step ? '<button class="btn btn-primary btn-start" id="verifyBtn">✅ I Have Finished This One</button>' : '')
+                //
+                // NOT for LootLabs: its confirmation is server-to-server, so
+                // the browser never holds a click id. Pressing Verify there
+                // could only ever land on a "no-click-id" page that looked like
+                // an error. The page explains that it confirms by itself.
+                + (step && step.provider !== 'lootlabs'
+                    ? '<button class="btn btn-primary btn-start" id="verifyBtn">✅ I Have Finished This One</button>' : '')
                 + '</div>';
             if (step) {
                 html += '<div class="warn" style="background:rgba(108,59,255,0.1);border-color:rgba(108,59,255,0.3);color:#a78bff">'
@@ -253,10 +259,15 @@
                 // and the visitor cannot tell "wait a little" from "the owner
                 // forgot the URL". Say which one it is. The worker only sends
                 // this boolean - never the click id or the IP.
-                if (step.provider === 'lootlabs' && shAdOpened === step.i && state.postbackSeen === false) {
-                    html += '<div class="warn">⏳ Waiting for LootLabs to confirm your ad... '
-                        + 'If this does not change within a minute: the owner must put the Postback URL into the LootLabs dashboard for THIS link (Advanced tab), '
-                        + 'with CLICK_ID, IP and UNIQUE_ID enabled. Keep this page open while the ad runs.</div>';
+                if (step.provider === 'lootlabs') {
+                    if (shAdOpened === step.i && state.postbackSeen === false) {
+                        html += '<div class="warn">⏳ Waiting for LootLabs to confirm your ad... '
+                            + 'If this does not change within a minute: the owner must put the Postback URL into the LootLabs dashboard for THIS link (Advanced tab), '
+                            + 'with CLICK_ID, IP and UNIQUE_ID enabled. Keep this page open while the ad runs.</div>';
+                    } else {
+                        html += '<div class="warn">LootLabs confirms your ad automatically - there is no button to press. '
+                            + 'Keep this page open and it updates within a few seconds after the ad finishes.</div>';
+                    }
                 }
             }
         }
