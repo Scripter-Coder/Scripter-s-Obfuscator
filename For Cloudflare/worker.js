@@ -12150,11 +12150,32 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + ' return\n'
         + 'end\n'
         // ---- 2. mint a session. proof, not payload.
-        + 'local resp=CALL("/sh/session",QS({id=ID,k=K or "",h=tostring(HW),h2=tostring(HW2),u=tostring(G.ScripterHubUser or "")}))\n'
+        // ONE RETRY ON AN UNREADABLE ANSWER.
+        //
+        // A non-SHS, non-SHERR body is not a refusal - it is a proxy or edge
+        // error page (a Cloudflare challenge, a 5xx HTML page, a truncated
+        // body), and those are transient. The first answer used to end the
+        // load immediately with "Bad response". Retrying twice costs nothing
+        // on the happy path (it never runs) and rides out the transient case.
+        // A real SHS/SHERR answer is never retried.
+        + 'local resp\n'
+        + 'local S,N\n'
+        + 'for _try=1,3 do\n'
+        + ' resp=CALL("/sh/session",QS({id=ID,k=K or "",h=tostring(HW),h2=tostring(HW2),u=tostring(G.ScripterHubUser or "")}))\n'
+        + ' if type(resp)=="string" then S,N=resp:match("^SHS (%S+) (%S+) %S+") end\n'
+        + ' if S and N then break end\n'
+        + ' if type(resp)=="string" and resp:sub(1,6)=="SHERR " then break end\n'
+        + ' if _try<3 then NAP() end\n'
+        + 'end\n'
         + 'if type(resp)~="string" then DIE("Could not reach the license server. Check your connection/executor, then re-execute.") return end\n'
         + 'if resp:sub(1,6)=="SHERR " then DIE(DENYMSG(resp:sub(7):gsub("%s+$",""))) return end\n'
-        + 'local S,N=resp:match("^SHS (%S+) (%S+) %S+")\n'
-        + 'if not S or not N then DIE("Bad response from the license server.") return end\n'
+        // The preview names what actually arrived instead of only "Bad
+        // response". A session line is redacted BEFORE printing: it is a
+        // credential and must never reach the console.
+        + 'if not S or not N then\n'
+        + ' local pv=tostring(resp):sub(1,70):gsub("SHS%s+%S+%s+%S+","SHS <redacted>")\n'
+        + ' DIE("Bad response from the license server: "..pv) return\n'
+        + 'end\n'
         // ---- 3. spend it. one shot, this is where the bytes come from.
         //
         // A SPENT NONCE IS RECOVERED, NOT REPORTED.
