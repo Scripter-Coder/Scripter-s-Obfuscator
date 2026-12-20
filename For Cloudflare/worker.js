@@ -5120,33 +5120,6 @@ async function loadLicenses(env) {
                 };
             }
         } catch (e) { /* a D1 read failure must not hide the KV keys */ }
-        // MERGE THE REWARD LEDGER TOO.
-        //
-        // The owner's Keys panel already shows ad-earned keys by reading this
-        // ledger (see the /sh/licenses GET route), so they look ACTIVE there.
-        // The redemption path (/sh/keycheck -> loadLicenses) did NOT read it:
-        // a reward key whose write to the KV blob or the licenses table was
-        // lost in a concurrent claim existed only in this ledger, and every
-        // visitor who pasted it got SHERR invalid while the owner saw a live
-        // key. The ledger is per-key and atomic, so it is a valid source.
-        try {
-            if (await rewardEnsureLedger(env)) {
-                const rewardRows = await qAll(env.SH_DB,
-                    'SELECT key_text, at, expires FROM reward_keys');
-                const rewardList = Array.isArray(rewardRows) ? rewardRows : ((rewardRows && rewardRows.results) || []);
-                for (const r of rewardList) {
-                    const k = String(r.key_text || '');
-                    if (!k || map[k]) continue;   // KV / licenses win for present keys
-                    map[k] = {
-                        note: 'Ad Reward',
-                        source: 'reward',
-                        expiresAt: Number(r.expires) || 0,
-                        hwid: '', banned: false, banReason: '', discordId: '',
-                        hwidResets: 0, executions: 0, lastAuthAt: 0, scriptId: ''
-                    };
-                }
-            }
-        } catch (e) { /* a ledger read failure must not hide the KV keys */ }
         // D1 rows for deleted keys must not be re-merged back into the view.
         try {
             const deleted = await loadDeletedKeys(env);
@@ -5165,6 +5138,54 @@ async function loadLicenses(env) {
     if (stateFor(env)) {
         try { await syncLicensesToD1(env, map); }
         catch (e) { console.error('[ScripterHub] license reconcile to D1 failed: ' + (e && e.message)); }
+    }
+
+    // MERGE THE REWARD LEDGER, AFTER THE RECONCILE.
+    //
+    // The owner's Keys panel already shows ad-earned keys by reading this
+    // ledger (see the /sh/licenses GET route), so they look ACTIVE there.
+    // The redemption path (/sh/keycheck -> loadLicenses) did NOT read it:
+    // a reward key whose write to the KV blob or the licenses table was
+    // lost in a concurrent claim existed only in this ledger, and every
+    // visitor who pasted it got SHERR invalid while the owner saw a live
+    // key.
+    //
+    // ORDER MATTERS. Merging before syncLicensesToD1 changed the map, which
+    // changed its fingerprint, which forced a FULL re-sync (a D1 write per
+    // license) on every fresh isolate - measured as a 60s session mint right
+    // after this shipped. Now the reconcile sees the same map it always did,
+    // and only the handful of ledger-only keys that are actually missing get
+    // a single row written, so the gate can still find them.
+    if (stateFor(env)) {
+        try {
+            if (await rewardEnsureLedger(env)) {
+                const deleted = await loadDeletedKeys(env).catch(function () { return {}; });
+                const rewardRows = await qAll(env.SH_DB,
+                    'SELECT key_text, at, expires FROM reward_keys');
+                const rewardList = Array.isArray(rewardRows) ? rewardRows : ((rewardRows && rewardRows.results) || []);
+                for (const r of rewardList) {
+                    const k = String(r.key_text || '');
+                    if (!k || map[k] || deleted[k]) continue;   // KV / licenses / tombstone win
+                    const expiresAt = Number(r.expires) || 0;
+                    map[k] = {
+                        note: 'Ad Reward', source: 'reward', expiresAt: expiresAt,
+                        hwid: '', banned: false, banReason: '', discordId: '',
+                        hwidResets: 0, executions: 0, lastAuthAt: 0, scriptId: ''
+                    };
+                    // ONE row, only for a key the licenses table is missing -
+                    // consumeSession() checks that table, so without it the
+                    // key would still be refused with nosession.
+                    try {
+                        await d1run(env.SH_DB,
+                            `INSERT INTO licenses(key,script_id,owner_id,hwid,expires_at,revoked_at,revoke_reason,executions,last_auth_at,created_at)
+                             VALUES (?,?,?,?,?,?,?,?,?,?)
+                             ON CONFLICT(key) DO NOTHING`,
+                            k, null, 'reward', null, expiresAt > 0 ? expiresAt : null,
+                            null, null, 0, null, Date.now());
+                    } catch (e) { /* the KV view still has it */ }
+                }
+            }
+        } catch (e) { /* a ledger read failure must not hide the KV keys */ }
     }
     return map;
 }
