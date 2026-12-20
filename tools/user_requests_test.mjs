@@ -163,7 +163,7 @@ check('Silent Mode is published with the script', () => {
 check('non-silent scripts get the five status prints', () => {
     for (const line of [
         'Script Sucessfully Executed', 'Checking Security Checks',
-        'Loading Script... (Will take approximately', 'Note: if script wont load or has error',
+        'Loading Script... downloaded in', '(Will take approximately', 'Note: if script wont load or has error',
         'Script Loaded Enjoy'
     ]) assert.ok(workerSrc.includes(line), 'missing status line: ' + line);
 });

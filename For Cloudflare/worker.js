@@ -12287,7 +12287,11 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         // ~6 s/MB of ciphertext. Keyless/chained skip DEC and pay compile +
         // VM startup: ~4 s/MB. The decrypt progress below then corrects this
         // number live on slow executors, and "Finished in" closes the loop.
-        + (statusOn ? 'if KEYED and not CH then SHSTATUS("Loading Script... (Will take approximately "..SHFMT(2+(#B/1024)*0.006)..") ✅⌛") else SHSTATUS("Loading Script... (Will take approximately "..SHFMT(1.5+(#B/1024)*0.004)..") ✅⌛") end\n' : '')
+        // "downloaded in" separates NETWORK time from compile/VM time: the
+        // obfuscated artifact itself runs in under 100 ms on Luau, so when a
+        // load takes minutes this number is where it went. Measured from the
+        // first status line (SH_T0), i.e. including the session mint.
+        + (statusOn ? 'if KEYED and not CH then SHSTATUS("Loading Script... downloaded in "..SHFMT(SHNOW()-SH_T0).." (Will take approximately "..SHFMT(2+(#B/1024)*0.006)..") ✅⌛") else SHSTATUS("Loading Script... downloaded in "..SHFMT(SHNOW()-SH_T0).." (Will take approximately "..SHFMT(1.5+(#B/1024)*0.004)..") ✅⌛") end\n' : '')
                 // ===========================================================================
         // 5. DECRYPT LOCALLY WITH THE LICENCE KEY
         //
