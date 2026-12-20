@@ -12069,9 +12069,19 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + ' return b\n'
         + 'end\n'
         + 'local function NAP() pcall(function() if task and task.wait then task.wait(0.2) end end) end\n'
+        // ONCE request() FAILS, STOP ASKING IT.
+        //
+        // Some executors expose request() but it hangs until a long timeout
+        // before failing, and the loader used to pay that timeout on EVERY
+        // call (session, artifact, vault) - three timeouts is the reported
+        // minute-long wait before the script even arrives. After one failure
+        // the rest of this load goes straight to the transport that works.
+        // HttpGet is the weaker transport (it cannot set headers), so this is
+        // only a fallback, never a preference.
+        + 'local REQBROKEN=false\n'
         + 'local function GET(url,tries)\n'
         + ' for _=1,(tries or 3) do\n'
-        + '  if request then\n'
+        + '  if request and not REQBROKEN then\n'
         // The executor User-Agent. A bare request() call sends none, and the
         // worker answers a request with no UA like a BROWSER - which means the
         // metadata page instead of the bytes, and loadstring() then fails on
@@ -12081,6 +12091,7 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + '   local ok,r=pcall(function() return request({Url=url,Method="GET",'
         + 'Headers={["User-Agent"]="Roblox/570 Delta Executor",["X-SH-Transport"]="header",["X-SH-Executor"]=EXNAME}}) end)\n'
         + '   if ok then local b=BODY(r) if b then return b end end\n'
+        + '   REQBROKEN=true\n'
         + '  end\n'
         + '  if game and game.HttpGet then\n'
         + '   local ok,r=pcall(function() return game:HttpGet(url,true) end)\n'
@@ -12093,10 +12104,11 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + 'local function CALL(path,q)\n'
         + ' local u=BASE..path..(q and ("?"..q) or "")\n'
         + ' for _=1,3 do\n'
-        + '  if request then\n'
+        + '  if request and not REQBROKEN then\n'
         + '   local ok,r=pcall(function() return request({Url=u,Method="POST",'
         + 'Headers={["Content-Type"]="application/json",["User-Agent"]="Roblox/570 Delta Executor",["X-SH-Transport"]="header",["X-SH-Executor"]=EXNAME}}) end)\n'
         + '   if ok then local b=BODY(r) if b then return b end end\n'
+        + '   REQBROKEN=true\n'
         + '  end\n'
         + '  local b=GET(u,1)\n'
         + '  if b then return b end\n'
@@ -12218,6 +12230,9 @@ function luaSessionBootstrap(id, base, keyless, hasVault, silentMode) {
         + 'end\n'
         + 'if type(body)~="string" then DIE("Delivery failed.") return end\n'
         + 'if body:sub(1,6)=="SHERR " then DIE(DENYMSG(body:sub(7):gsub("%s+$",""))) return end\n'
+        // Split the trace: everything up to here is the session mint plus the
+        // artifact fetch. What follows is the vault, then the VM.
+        + (statusOn ? 'SHSTATUS("Script received in "..SHFMT(SHNOW()-SH_T0).." ✅")\n' : '')
         // The vault, fetched AFTER the spend (see the order note above) and
         // still before assembly/decrypt/execute, under the current pair -
         // the original one, or the recovery pair if the retry fired.
