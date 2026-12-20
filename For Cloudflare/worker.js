@@ -4891,14 +4891,37 @@ async function syncLicensesToD1(env, map) {
     let fp = 0;
     for (let i = 0; i < raw.length; i++) fp = (fp * 33 + raw.charCodeAt(i)) >>> 0;
     if (env.__licFp === fp) return; // unchanged since last sync - skip ~380 writes
+    // WRITE ONLY WHAT ACTUALLY CHANGED.
+    //
+    // The fingerprint cache above is per isolate, so every COLD isolate used to
+    // rewrite every license AND its owner row on its first request - roughly
+    // 760 sequential D1 statements. Measured live: POST /sh/session hung over a
+    // minute on a cold isolate, then answered instantly on the warm one. One
+    // SELECT and a diff turns that into a single read plus (usually) no writes.
+    const existing = new Map();
+    try {
+        const rows = await qAll(state._db, 'SELECT key,hwid,expires_at,revoked_at,executions FROM licenses');
+        const list = Array.isArray(rows) ? rows : ((rows && rows.results) || []);
+        for (const row of list) existing.set(String(row.key || ''), row);
+    } catch (e) {
+        // A failed read must not skip the sync: fall through and write it all.
+    }
     const now = Date.now();
     for (const key of Object.keys(map || {})) {
         const r = map[key] || {};
-        const owner = d1UserId(r.user || r.owner || '') || 'unknown-owner';
-        await ensureUserRow(state, owner, owner, now);
         const expiresAt = Number(r.expiresAt) || 0;
         const hwid = String(r.hwid || '').slice(0, 300);
         const scriptId = String(r.scriptId || '').slice(0, 60) || null;
+        const old = existing.get(String(key).slice(0, 200));
+        if (old
+            && String(old.hwid || '') === hwid
+            && (Number(old.expires_at) || 0) === expiresAt
+            && (!!old.revoked_at === !!r.banned)
+            && (Number(old.executions) || 0) === (Number(r.executions) || 0)) {
+            continue;   // identical row - no D1 round trip at all
+        }
+        const owner = d1UserId(r.user || r.owner || '') || 'unknown-owner';
+        await ensureUserRow(state, owner, owner, now);
         await d1run(state._db,
             `INSERT INTO licenses(key,script_id,owner_id,hwid,expires_at,revoked_at,revoke_reason,executions,last_auth_at,created_at)
              VALUES (?,?,?,?,?,?,?,?,?,?)
